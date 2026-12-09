@@ -6,6 +6,7 @@ This module provides security and validation utilities:
     - sanitize_select_columns: Validates column names
     - safe_join_path: Prevents path traversal attacks
     - validate_dataset_id: Validates CBS dataset identifiers
+    - validate_odata_identifier: Validates OData endpoint/dimension names
 """
 import os
 import re
@@ -15,21 +16,6 @@ from typing import Optional
 from .errors import ValidationError, PathTraversalError
 
 logger = logging.getLogger(__name__)
-
-# Allowed OData operators and functions
-ODATA_OPERATORS = frozenset([
-    'eq', 'ne', 'gt', 'lt', 'ge', 'le',
-    'and', 'or', 'not',
-    'add', 'sub', 'mul', 'div', 'mod'
-])
-
-ODATA_FUNCTIONS = frozenset([
-    'substringof', 'startswith', 'endswith',
-    'length', 'indexof', 'replace', 'substring',
-    'tolower', 'toupper', 'trim', 'concat',
-    'year', 'month', 'day', 'hour', 'minute', 'second',
-    'round', 'floor', 'ceiling'
-])
 
 # Pattern for potentially dangerous characters
 DANGEROUS_PATTERN = re.compile(r'[;<>{}|\\\x00-\x1f]')
@@ -249,3 +235,40 @@ def validate_dataset_id(dataset_id: str) -> str:
         )
 
     return dataset_id
+
+
+def validate_odata_identifier(name: str, field: str = "endpoint_name") -> str:
+    """
+    Validate an OData identifier (endpoint or dimension name).
+
+    Endpoint/dimension names become path segments in OData URLs, so only plain
+    identifiers are allowed: no query separators, path traversal, or whitespace.
+
+    Args:
+        name: Identifier to validate (e.g., 'Geslacht', 'Perioden')
+        field: Field name to report in validation errors
+
+    Returns:
+        Validated identifier (trimmed)
+
+    Raises:
+        ValidationError: If the identifier is not a plain OData identifier
+    """
+    name = name.strip()
+
+    if not name:
+        raise ValidationError("OData identifier cannot be empty", field=field)
+
+    if len(name) > 128:
+        raise ValidationError(
+            f"OData identifier too long: '{name}' (max 128 characters)",
+            field=field
+        )
+
+    if not IDENTIFIER_PATTERN.match(name):
+        raise ValidationError(
+            f"Invalid OData identifier: '{name}'. Must start with a letter or underscore and contain only letters, digits, and underscores.",
+            field=field
+        )
+
+    return name

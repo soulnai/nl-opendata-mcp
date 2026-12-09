@@ -1,7 +1,6 @@
 """
 Tests for input validation and security functions.
 """
-from nl_opendata_mcp import server
 import pytest
 import sys
 import os
@@ -9,13 +8,16 @@ import os
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from pydantic import ValidationError as PydanticValidationError
+
+from nl_opendata_mcp.models import QueryDatasetInput, SaveDatasetInput
 from nl_opendata_mcp.utils import (
     validate_dataset_id,
+    validate_odata_identifier,
     sanitize_odata_filter,
     sanitize_select_columns,
     safe_join_path,
     ValidationError,
-    PathTraversalError,
 )
 
 
@@ -181,3 +183,100 @@ class TestPathTraversalProtection:
         """Test that null bytes are blocked."""
         with pytest.raises(ValidationError):
             safe_join_path("/base/dir", "file\x00.csv")
+
+
+class TestODataIdentifierValidation:
+    """Tests for OData endpoint/dimension name validation."""
+
+    def test_valid_identifier(self):
+        """Test valid dimension name."""
+        assert validate_odata_identifier("Geslacht") == "Geslacht"
+
+    def test_valid_identifier_with_digits_and_underscore(self):
+        """Test valid name with digits and underscore."""
+        assert validate_odata_identifier("SoortRegio_2") == "SoortRegio_2"
+
+    def test_strips_whitespace(self):
+        """Test that whitespace is stripped."""
+        assert validate_odata_identifier("  Perioden  ") == "Perioden"
+
+    def test_query_injection_raises(self):
+        """Test that a query-string injection raises."""
+        with pytest.raises(ValidationError):
+            validate_odata_identifier("Geslacht?$top=999999")
+
+    def test_path_traversal_raises(self):
+        """Test that path traversal raises."""
+        with pytest.raises(ValidationError):
+            validate_odata_identifier("../x")
+
+    def test_empty_raises(self):
+        """Test that an empty name raises."""
+        with pytest.raises(ValidationError):
+            validate_odata_identifier("")
+
+    def test_space_raises(self):
+        """Test that a name with a space raises."""
+        with pytest.raises(ValidationError):
+            validate_odata_identifier("My Dimension")
+
+
+class TestSaveDatasetTopBound:
+    """SaveDatasetInput.top must be bounded, like QueryDatasetInput.top."""
+
+    def test_top_above_max_raises(self):
+        """Test that top above 10000 raises."""
+        with pytest.raises(PydanticValidationError):
+            SaveDatasetInput(dataset_id="85313NED", file_name="x.csv", top=10001)
+
+    def test_top_at_max_ok(self):
+        """Test that top at the maximum is accepted."""
+        params = SaveDatasetInput(dataset_id="85313NED", file_name="x.csv", top=10000)
+        assert params.top == 10000
+
+
+class TestFilterQueryParamInjection:
+    """A filter containing '&' must not inject extra query parameters."""
+
+    @pytest.mark.asyncio
+    async def test_injected_filter_stays_in_filter_value(self, monkeypatch):
+        """The injected filter must travel as a single encoded $filter value."""
+        import httpx
+
+        from nl_opendata_mcp.tools import query as query_module
+
+        captured = {}
+
+        async def fake_fetch(url, params=None, **kwargs):
+            captured["url"] = url
+            captured["params"] = params
+
+            class FakeResponse:
+                def json(self):
+                    return {"value": []}
+
+            return FakeResponse()
+
+        monkeypatch.setattr(query_module, "fetch_with_retry", fake_fetch)
+
+        params = QueryDatasetInput(
+            dataset_id="85313NED",
+            top=5,
+            filter="Geslacht eq 'T001038'&$top=999999",
+        )
+        result = await query_module.cbs_query_dataset(params)
+
+        # Empty result short-circuits before translation, so no network is used.
+        assert result == "No records found."
+
+        sent = captured["params"]
+        # Exactly the intended options - nothing was injected.
+        assert set(sent) == {"$format", "$top", "$skip", "$filter"}
+        assert sent["$top"] == 5
+        # The injection is intact inside the filter value...
+        assert sent["$filter"] == "Geslacht eq 'T001038'&$top=999999"
+        # ...and URL-encoding keeps it there: the final query string has
+        # exactly four parameters and the filter value round-trips.
+        final_url = httpx.URL(captured["url"], params=sent)
+        assert len(final_url.params) == 4
+        assert final_url.params["$filter"] == "Geslacht eq 'T001038'&$top=999999"

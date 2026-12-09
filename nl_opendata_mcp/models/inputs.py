@@ -42,36 +42,10 @@ class SaveDatasetInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     dataset_id: str = Field(..., min_length=1, description="Dataset ID (e.g., '85313NED')")
     file_name: str = Field(..., min_length=1, description="File name to save the dataset")
-    top: int = Field(default=1000, ge=1, description="Records per request (only if fetch_all=False)")
+    top: int = Field(default=1000, ge=1, le=10000, description="Records per request, 1-10000 (only if fetch_all=False)")
     skip: int = Field(default=0, ge=0, description="Records to skip (only if fetch_all=False)")
     fetch_all: bool = Field(default=False, description="If True, fetch all records using pagination")
     translate: bool = Field(default=True, description="Translate coded values to human-readable text (dimension values and column names)")
-
-
-class OutputFormat(str, Enum):
-    """Output format options."""
-    CSV = "csv"
-    PARQUET = "parquet"
-
-
-class AnalyzeRemoteInput(BaseModel):
-    """Input model for remote dataset analysis."""
-    model_config = ConfigDict(str_strip_whitespace=True)
-    dataset_id: str = Field(..., min_length=1, description="Dataset ID (e.g., '85313NED')")
-    analysis_code: Optional[str] = Field(default=None, description="Python code to execute on 'df' DataFrame (optional if script_path is used)")
-    script_path: Optional[str] = Field(default=None, description="Path to a .py file containing the analysis code (preferred for complex analysis)")
-    filter: Optional[str] = Field(default=None, description="OData filter to apply before fetching (e.g., \"Perioden eq '2023JJ00'\")")
-    select: Optional[List[str]] = Field(default=None, description="Column names to fetch (reduces data transfer)")
-    top: int = Field(default=10000, ge=1, le=100000, description="Maximum records to fetch (default: 10000)")
-    translate: bool = Field(default=True, description="Translate coded dimension values to human-readable text")
-
-
-class AnalyzeLocalInput(BaseModel):
-    """Input model for local dataset analysis."""
-    model_config = ConfigDict(str_strip_whitespace=True)
-    dataset_name: str = Field(..., min_length=1, description="Dataset name (e.g., 'test_dataset.csv')")
-    analysis_code: Optional[str] = Field(default=None, description="Python code to execute on 'df' DataFrame (optional if script_path is used)")
-    script_path: Optional[str] = Field(default=None, description="Path to a .py file containing the analysis code (preferred for complex analysis)")
 
 
 class QueryDatasetInput(BaseModel):

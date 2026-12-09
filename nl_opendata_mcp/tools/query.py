@@ -2,8 +2,10 @@
 Query tools for fetching and inspecting CBS dataset data.
 """
 import logging
+from typing import Any
+
 import pandas as pd
-from fastmcp import Context
+from mcp.server.mcpserver.exceptions import ToolError
 
 from ..config import get_settings
 from ..models import DatasetIdInput, QueryDatasetInput
@@ -23,36 +25,23 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
-async def cbs_estimate_dataset_size(ctx: Context, params: DatasetIdInput) -> str:
-    """
-    Estimates the size of a dataset before fetching. Use to plan your query strategy.
-
-    Args:
-        params: DatasetIdInput containing:
-            - dataset_id (str): Dataset ID (e.g., '85313NED')
-
-    Returns:
-        str: Size estimation with row count, column count, and recommended fetch strategy
-
-    Example:
-        - Use when: "How big is dataset 85313NED?" -> dataset_id="85313NED"
-    """
+async def cbs_estimate_dataset_size(params: DatasetIdInput) -> str:
+    """Estimate the size (rows and columns) of a dataset before fetching."""
     try:
         dataset_id = validate_dataset_id(params.dataset_id)
     except ValidationError as e:
-        return e.to_error_string()
+        raise ToolError(e.to_error_string()) from e
 
-    ctx.info(f"Estimating size for dataset {dataset_id}...")
-    logger.info(f"Estimating dataset size: {dataset_id}")
+    logger.info(f"Estimating size for dataset {dataset_id}...")
 
     output = [f"DATASET SIZE ESTIMATE: {dataset_id}", "=" * 40]
 
     try:
         client = await HTTPClientManager.get_client()
+        base_url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet"
 
         # Get sample for column info
-        sample_url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet?$format=json&$top=1"
-        sample_resp = await client.get(sample_url)
+        sample_resp = await client.get(base_url, params={"$format": "json", "$top": 1})
         sample_resp.raise_for_status()
         sample_data = sample_resp.json().get('value', [])
 
@@ -66,24 +55,21 @@ async def cbs_estimate_dataset_size(ctx: Context, params: DatasetIdInput) -> str
             return "\n".join(output)
 
         # Estimate rows
-        test_url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet?$format=json&$top=1&$skip=100000"
-        test_resp = await client.get(test_url)
+        test_resp = await client.get(base_url, params={"$format": "json", "$top": 1, "$skip": 100000})
         test_data = test_resp.json().get('value', [])
 
         if test_data:
             row_estimate = ">100,000 rows"
             strategy = "LARGE: Use cbs_save_dataset(fetch_all=True) with select parameter"
         else:
-            test_url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet?$format=json&$top=1&$skip=10000"
-            test_resp = await client.get(test_url)
+            test_resp = await client.get(base_url, params={"$format": "json", "$top": 1, "$skip": 10000})
             test_data = test_resp.json().get('value', [])
 
             if test_data:
                 row_estimate = "10,000 - 100,000 rows"
                 strategy = "MEDIUM: Consider using select parameter to reduce columns"
             else:
-                test_url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet?$format=json&$top=1&$skip=1000"
-                test_resp = await client.get(test_url)
+                test_resp = await client.get(base_url, params={"$format": "json", "$top": 1, "$skip": 1000})
                 test_data = test_resp.json().get('value', [])
 
                 if test_data:
@@ -103,47 +89,31 @@ async def cbs_estimate_dataset_size(ctx: Context, params: DatasetIdInput) -> str
         return "\n".join(output)
 
     except Exception as e:
-        return handle_http_error(e, "cbs_estimate_dataset_size")
+        raise ToolError(handle_http_error(e, "cbs_estimate_dataset_size")) from e
 
 
-async def cbs_query_dataset(ctx: Context, params: QueryDatasetInput) -> str:
-    """
-    Queries data from a dataset with optional filtering and column selection.
-
-    Args:
-        params: QueryDatasetInput containing:
-            - dataset_id (str): Dataset ID (e.g., '85313NED')
-            - top (int): Number of records (default: 10)
-            - skip (int): Records to skip (default: 0)
-            - filter (str, optional): OData filter (e.g., "Perioden eq '2023JJ00'")
-            - select (List[str], optional): Column names to return
-            - compact (bool): Return summary for large results (default: True)
-            - translate (bool): Translate coded values to text (default: True)
-
-    Returns:
-        str: CSV data or compact summary depending on result size
-
-    Example:
-        - Use when: "Get population data for 2023" -> filter="Perioden eq '2023JJ00'"
-    """
+async def cbs_query_dataset(params: QueryDatasetInput) -> str:
+    """Query dataset rows with optional OData filtering and column selection."""
     try:
         dataset_id = validate_dataset_id(params.dataset_id)
         sanitized_filter = sanitize_odata_filter(params.filter)
         sanitized_select = sanitize_select_columns(params.select)
     except ValidationError as e:
-        return e.to_error_string()
+        raise ToolError(e.to_error_string()) from e
 
-    url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet?$format=json&$top={params.top}&$skip={params.skip}"
+    # Query options go to httpx as params: values are URL-encoded, so a filter
+    # containing '&' or '#' cannot inject extra query parameters.
+    url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet"
+    query_params: dict[str, Any] = {"$format": "json", "$top": params.top, "$skip": params.skip}
     if sanitized_filter:
-        url += f"&$filter={sanitized_filter}"
+        query_params["$filter"] = sanitized_filter
     if sanitized_select:
-        url += f"&$select={','.join(sanitized_select)}"
+        query_params["$select"] = ",".join(sanitized_select)
 
-    ctx.info(f"Querying dataset {dataset_id}: {url}")
     logger.info(f"Querying dataset: {dataset_id}, top={params.top}, skip={params.skip}, has_filter={sanitized_filter is not None}, translate={params.translate}")
 
     try:
-        response = await fetch_with_retry(url)
+        response = await fetch_with_retry(url, params=query_params)
         data = response.json().get('value', [])
 
         if not data:
@@ -154,7 +124,7 @@ async def cbs_query_dataset(ctx: Context, params: QueryDatasetInput) -> str:
         # Auto-translate coded dimension values to human-readable text
         if params.translate:
             try:
-                ctx.info(f"Translating dimension values for {dataset_id}...")
+                logger.info(f"Translating dimension values for {dataset_id}...")
                 df = await translator.translate_dataframe(df, dataset_id)
             except Exception as e:
                 logger.warning(f"Translation failed for {dataset_id}: {e}")
@@ -174,43 +144,40 @@ async def cbs_query_dataset(ctx: Context, params: QueryDatasetInput) -> str:
         return df.to_csv(index=False)
 
     except Exception as e:
-        return handle_http_error(e, "cbs_query_dataset")
+        raise ToolError(handle_http_error(e, "cbs_query_dataset")) from e
 
 
-async def cbs_inspect_dataset_details(ctx: Context, params: DatasetIdInput) -> str:
-    """
-    Compact dataset overview: title, columns, dimensions, and sample data.
-    Use cbs_get_metadata for detailed info on specific aspects.
-
-    Args:
-        params: DatasetIdInput containing:
-            - dataset_id (str): Dataset ID (e.g., '85313NED')
-
-    Returns:
-        str: Compact report with title, column list, dimensions, and 3-row sample
-    """
+async def cbs_inspect_dataset_details(params: DatasetIdInput) -> str:
+    """Compact dataset overview: title, dimensions, measures, and sample data."""
     try:
         dataset_id = validate_dataset_id(params.dataset_id)
     except ValidationError as e:
-        return e.to_error_string()
+        raise ToolError(e.to_error_string()) from e
 
     logger.info(f"Inspecting dataset: {dataset_id}")
     output = []
 
-    # Check if CBS dataset exists
+    # Get a client up front: if this fails we cannot check either source, and
+    # reporting "not found" would hide the real problem.
     try:
         client = await HTTPClientManager.get_client()
+    except Exception as e:
+        raise ToolError(handle_http_error(e, "cbs_inspect_dataset_details")) from e
+
+    # Check if CBS dataset exists
+    try:
         odata_url = f"{settings.data_base_url}/{dataset_id}"
         response = await client.get(odata_url)
         is_cbs = response.status_code == 200
-    except:
+    except Exception as e:
+        logger.warning(f"CBS check failed for {dataset_id}: {e}")
         is_cbs = False
 
     if not is_cbs:
         # Check data.overheid.nl
-        ckan_url = f"{settings.ckan_base_url}/package_show?id={dataset_id}"
+        ckan_url = f"{settings.ckan_base_url}/package_show"
         try:
-            response = await client.get(ckan_url)
+            response = await client.get(ckan_url, params={"id": dataset_id})
             if response.status_code == 200 and response.json().get('success'):
                 pkg = response.json()['result']
                 output.append(f"DATASET: {dataset_id} (data.overheid.nl - Download only)")
@@ -219,13 +186,13 @@ async def cbs_inspect_dataset_details(ctx: Context, params: DatasetIdInput) -> s
                 output.append(f"Description: {desc}...")
                 output.append(f"Resources: {len(pkg.get('resources', []))} files")
                 return "\n".join(output)
-        except:
-            pass
+        except Exception as e:
+            logger.warning(f"data.overheid.nl check failed for {dataset_id}: {e}")
         return f"Dataset '{dataset_id}' not found in CBS or data.overheid.nl"
 
     # Get title from catalog
     if not catalog_cache.is_loaded:
-        await load_catalog_cache(ctx)
+        await load_catalog_cache()
     cbs_match = next((item for item in catalog_cache.data if item.get('Identifier') == dataset_id), None)
     title = cbs_match.get('Title', 'Unknown') if cbs_match else 'Unknown'
 
@@ -235,8 +202,8 @@ async def cbs_inspect_dataset_details(ctx: Context, params: DatasetIdInput) -> s
 
     # Fetch structure (DataProperties) - compact format
     try:
-        prop_url = f"{settings.data_base_url}/{dataset_id}/DataProperties?$format=json"
-        resp = await client.get(prop_url)
+        prop_url = f"{settings.data_base_url}/{dataset_id}/DataProperties"
+        resp = await client.get(prop_url, params={"$format": "json"})
         if resp.status_code == 200:
             props = resp.json().get('value', [])
             dimensions = [p for p in props if p.get('Type') == 'Dimension']
@@ -260,8 +227,8 @@ async def cbs_inspect_dataset_details(ctx: Context, params: DatasetIdInput) -> s
 
     # Fetch sample data (3 rows only)
     try:
-        data_url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet?$format=json&$top=3"
-        resp = await client.get(data_url)
+        data_url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet"
+        resp = await client.get(data_url, params={"$format": "json", "$top": 3})
         if resp.status_code == 200:
             records = resp.json().get('value', [])
             if records:
@@ -269,8 +236,8 @@ async def cbs_inspect_dataset_details(ctx: Context, params: DatasetIdInput) -> s
                 # Translate dimension values
                 try:
                     df = await translator.translate_dataframe(df, dataset_id)
-                except:
-                    pass
+                except Exception as e:
+                    logger.warning(f"Translation failed for {dataset_id}: {e}")
                 # Limit columns shown
                 cols = df.columns.tolist()[:8]
                 output.append(f"SAMPLE ({len(records)} rows, showing {len(cols)}/{len(df.columns)} cols):")

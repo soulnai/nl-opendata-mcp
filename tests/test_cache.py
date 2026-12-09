@@ -2,42 +2,14 @@
 """
 Tests for cache functionality.
 """
-import pytest
 import sys
 import os
-import json
 import tempfile
-from datetime import datetime, timedelta
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from nl_opendata_mcp.services.cache import CatalogCache, DatasetCache, CacheEntry
-
-
-class TestCacheEntry:
-    """Tests for CacheEntry class."""
-
-    def test_create_entry(self):
-        """Test creating a cache entry."""
-        entry = CacheEntry.create({"test": "data"}, ttl_hours=24)
-        assert entry.data == {"test": "data"}
-        assert not entry.is_expired
-
-    def test_expired_entry(self):
-        """Test expired entry detection."""
-        past = datetime.now() - timedelta(hours=1)
-        entry = CacheEntry(
-            data={"test": "data"},
-            created_at=(past - timedelta(hours=25)).isoformat(),
-            expires_at=past.isoformat()
-        )
-        assert entry.is_expired
-
-    def test_age_calculation(self):
-        """Test age calculation."""
-        entry = CacheEntry.create({"test": "data"}, ttl_hours=24)
-        assert entry.age_hours < 1  # Just created
+from nl_opendata_mcp.services.cache import CatalogCache, DatasetCache
 
 
 class TestCatalogCache:

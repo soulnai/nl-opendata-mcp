@@ -9,7 +9,7 @@ from importlib.metadata import version, PackageNotFoundError
 try:
     __version__ = version("nl-opendata-mcp")
 except PackageNotFoundError:
-    __version__ = "0.4.8"
+    __version__ = "0.0.0"
 
 from .config import Settings, get_settings
 

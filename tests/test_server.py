@@ -1,10 +1,9 @@
 """
-Test suite for the overheid-mcp server.
+Test suite for the nl-opendata-mcp server.
 Tests all tools and full dataset features.
 Updated to work with async tools and Pydantic input models.
 """
 import asyncio
-import json
 import os
 import pytest
 
@@ -16,32 +15,15 @@ from nl_opendata_mcp.models import (
     SearchField,
     DatasetIdInput,
     SaveDatasetInput,
-    AnalyzeRemoteInput,
     QueryDatasetInput,
     GetMetadataInput,
     MetadataType,
 )
 from nl_opendata_mcp.config import get_settings
-from nl_opendata_mcp.services.cache import catalog_cache, dataset_cache
+from nl_opendata_mcp.services.cache import dataset_cache
 
 # Every test in this module makes live HTTP calls to the CBS OData API.
 pytestmark = pytest.mark.live
-
-# Base URL for direct API testing
-DATA_BASE_URL = "https://opendata.cbs.nl/ODataFeed/OData"
-
-
-class MockContext:
-    """Mock context for testing FastMCP tools"""
-    def info(self, msg):
-        print(f"[INFO] {msg}")
-    def error(self, msg):
-        print(f"[ERROR] {msg}")
-    def warning(self, msg):
-        print(f"[WARNING] {msg}")
-
-
-ctx = MockContext()
 
 
 def get_fn(tool):
@@ -55,7 +37,7 @@ async def test_list_datasets():
     print("Testing cbs_list_datasets...")
     fn = get_fn(server.cbs_list_datasets)
     params = ListDatasetsInput(top=2)
-    result = await fn(ctx, params)
+    result = await fn(params)
     print("Success! Result length:", len(result))
     print("Preview:", result[:100].replace('\n', ' '))
 
@@ -64,7 +46,7 @@ async def test_search_datasets():
     print("\nTesting cbs_search_datasets...")
     fn = get_fn(server.cbs_search_datasets)
     params = SearchDatasetsInput(query="Bevolking", top=2)
-    result = await fn(ctx, params)
+    result = await fn(params)
     print(f"Success! Result length:", len(result))
     print("Preview:", result[:100].replace('\n', ' '))
 
@@ -73,7 +55,7 @@ async def test_search_datasets_with_field():
     print("\nTesting cbs_search_datasets with search_field parameter...")
     fn = get_fn(server.cbs_search_datasets)
     params = SearchDatasetsInput(query="Bevolking", top=2, search_field=SearchField.SUMMARY)
-    result = await fn(ctx, params)
+    result = await fn(params)
     print(f"Success! Result length:", len(result))
     print("Preview:", result[:100].replace('\n', ' '))
 
@@ -82,7 +64,7 @@ async def test_estimate_dataset_size():
     print("\nTesting cbs_estimate_dataset_size...")
     fn = get_fn(server.cbs_estimate_dataset_size)
     params = DatasetIdInput(dataset_id="85313NED")
-    result = await fn(ctx, params)
+    result = await fn(params)
     print("Success! Result:")
     print(result)
 
@@ -91,7 +73,7 @@ async def test_get_metadata():
     print("\nTesting cbs_get_metadata (unified)...")
     fn = get_fn(server.cbs_get_metadata)
     params = GetMetadataInput(dataset_id="85313NED", metadata_type=MetadataType.INFO)
-    result = await fn(ctx, params)
+    result = await fn(params)
     print("Success! Result length:", len(result))
     print("Preview:", result[:100].replace('\n', ' '))
 
@@ -101,7 +83,7 @@ async def test_save_dataset():
     fn = get_fn(server.cbs_save_dataset)
     path = "test_dataset.csv"
     params = SaveDatasetInput(dataset_id="85313NED", file_name=path, top=50)
-    result = await fn(ctx, params)
+    result = await fn(params)
     print("Success!", result)
     full_path = os.path.join(server.settings.downloads_path, path)
     if os.path.exists(full_path):
@@ -126,7 +108,7 @@ async def test_save_dataset_cache():
     # First Call - Should download
     print("  1. First save (should download)...")
     params = SaveDatasetInput(dataset_id="85313NED", file_name=path, top=10)
-    result1 = await fn(ctx, params)
+    result1 = await fn(params)
     print("  Result 1:", result1)
 
     if "cached" in result1:
@@ -136,7 +118,7 @@ async def test_save_dataset_cache():
 
     # Second Call - Should be cached
     print("  2. Second save (should cache)...")
-    result2 = await fn(ctx, params)
+    result2 = await fn(params)
     print("  Result 2:", result2)
 
     if "cached" in result2:
@@ -155,32 +137,8 @@ async def test_query_dataset():
     print("\nTesting cbs_query_dataset...")
     fn = get_fn(server.cbs_query_dataset)
     params = QueryDatasetInput(dataset_id="85313NED", top=2)
-    result = await fn(ctx, params)
+    result = await fn(params)
     print("Success!", result[:200] if len(result) > 200 else result)
-
-
-async def test_analyze_dataset():
-    print("\nTesting cbs_analyze_remote_dataset...")
-    fn = get_fn(server.cbs_analyze_remote_dataset)
-    code = """
-print(f"Row count: {len(df)}")
-print("Columns:", df.columns.tolist())
-result = df.describe().to_string()
-"""
-    params = AnalyzeRemoteInput(dataset_id="85313NED", analysis_code=code)
-    result = await fn(ctx, params)
-    print("Analysis Result:")
-    print(result[:500] + "..." if len(result) > 500 else result)
-
-
-def test_generate_odata_filter():
-    print("\nTesting generate_odata_filter prompt...")
-    fn = get_fn(server.generate_odata_filter)
-    table_structure = '{"columns": [{"name": "Age", "type": "int"}, {"name": "Population", "type": "int"}]}'
-    user_query = "Population in 2023"
-    prompt = fn(table_structure, user_query)
-    print("Generated Prompt Preview:")
-    print(prompt[:200] + "...")
 
 
 async def run_all_tests():
@@ -199,8 +157,6 @@ async def run_all_tests():
     await test_estimate_dataset_size()
     await test_get_metadata()
     await test_query_dataset()
-    await test_analyze_dataset()
-    test_generate_odata_filter()
 
     # New tests for save functionality
     await test_save_dataset()

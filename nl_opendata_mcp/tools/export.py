@@ -1,9 +1,10 @@
 """
-Export tools for saving CBS datasets to files.
+Export tools for saving CBS datasets to files and listing saved files.
 """
 import logging
+import os
 import pandas as pd
-from fastmcp import Context
+from mcp.server.mcpserver.exceptions import ToolError
 
 from ..config import get_settings
 from ..models import SaveDatasetInput
@@ -23,51 +24,37 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
-async def cbs_save_dataset(ctx: Context, params: SaveDatasetInput) -> str:
-    """
-    Saves a dataset to a CSV file.
-
-    Args:
-        params: SaveDatasetInput containing:
-            - dataset_id (str): Dataset ID (e.g., '85313NED')
-            - file_name (str): File name to save the dataset. Default: downloads/{dataset_id}.csv
-            - top (int): Records per request (default: 1000, only if fetch_all=False)
-            - skip (int): Records to skip (default: 0, only if fetch_all=False)
-            - fetch_all (bool): Fetch all records with pagination (default: False)
-            - translate (bool): Translate coded values to human-readable text (default: True)
-
-    Returns:
-        str: Success message with file path and record count, or error message
-    """
+async def cbs_save_dataset(params: SaveDatasetInput) -> str:
+    """Save a dataset to a CSV file in the downloads directory."""
     try:
         dataset_id = validate_dataset_id(params.dataset_id)
         # Use safe path joining to prevent path traversal
         ensure_directory_exists(settings.downloads_path)
         full_path = safe_join_path(settings.downloads_path, params.file_name)
     except (ValidationError, MCPError) as e:
-        return e.to_error_string()
+        raise ToolError(e.to_error_string()) from e
 
     logger.info(f"Saving dataset {dataset_id} to {full_path}")
 
     try:
         # Check cache
         if dataset_cache.exists(full_path):
-            ctx.info(f"Serving dataset from cache: {full_path}")
+            logger.info(f"Serving dataset from cache: {full_path}")
             return f"Dataset already saved to {full_path} (cached)"
 
         client = await HTTPClientManager.get_client()
 
         if params.fetch_all:
-            ctx.info(f"Fetching full dataset {dataset_id} with pagination...")
+            logger.info(f"Fetching full dataset {dataset_id} with pagination...")
             all_records = []
             batch_size = settings.batch_size
             current_skip = 0
 
             while True:
-                url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet?$format=json&$top={batch_size}&$skip={current_skip}"
-                ctx.info(f"Fetching batch: skip={current_skip}, top={batch_size}")
+                url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet"
+                logger.info(f"Fetching batch: skip={current_skip}, top={batch_size}")
 
-                response = await client.get(url)
+                response = await client.get(url, params={"$format": "json", "$top": batch_size, "$skip": current_skip})
                 response.raise_for_status()
                 records = response.json().get('value', [])
 
@@ -78,7 +65,7 @@ async def cbs_save_dataset(ctx: Context, params: SaveDatasetInput) -> str:
                 current_skip += batch_size
 
                 if current_skip > settings.max_records_per_fetch:
-                    ctx.warning(f"Reached maximum record limit ({settings.max_records_per_fetch:,}). Stopping pagination.")
+                    logger.warning(f"Reached maximum record limit ({settings.max_records_per_fetch:,}). Stopping pagination.")
                     break
 
             if not all_records:
@@ -89,11 +76,11 @@ async def cbs_save_dataset(ctx: Context, params: SaveDatasetInput) -> str:
             # Apply translation if requested (values only, column names stay as valid identifiers)
             if params.translate:
                 try:
-                    ctx.info(f"Translating dimension values for {dataset_id}...")
+                    logger.info(f"Translating dimension values for {dataset_id}...")
                     df = await translator.translate_dataframe(df, dataset_id)
                 except Exception as e:
                     logger.warning(f"Translation failed for {dataset_id}: {e}")
-                    ctx.warning(f"Translation failed, saving with original codes: {e}")
+                    # Continue with untranslated data
 
             df.to_csv(full_path, index=False)
 
@@ -104,10 +91,10 @@ async def cbs_save_dataset(ctx: Context, params: SaveDatasetInput) -> str:
             logger.info(f"Dataset saved: {full_path} ({len(all_records)} records){translated_msg}")
             return f"Full dataset saved to {full_path} ({len(all_records)} records){translated_msg}"
         else:
-            url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet?$format=json&$top={params.top}&$skip={params.skip}"
-            ctx.info(f"Fetching data for dataset: {url}")
+            url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet"
+            logger.info(f"Fetching data for dataset: {url}")
 
-            response = await client.get(url)
+            response = await client.get(url, params={"$format": "json", "$top": params.top, "$skip": params.skip})
             response.raise_for_status()
             records = response.json().get('value', [])
 
@@ -119,11 +106,11 @@ async def cbs_save_dataset(ctx: Context, params: SaveDatasetInput) -> str:
             # Apply translation if requested (values only, column names stay as valid identifiers)
             if params.translate:
                 try:
-                    ctx.info(f"Translating dimension values for {dataset_id}...")
+                    logger.info(f"Translating dimension values for {dataset_id}...")
                     df = await translator.translate_dataframe(df, dataset_id)
                 except Exception as e:
                     logger.warning(f"Translation failed for {dataset_id}: {e}")
-                    ctx.warning(f"Translation failed, saving with original codes: {e}")
+                    # Continue with untranslated data
 
             df.to_csv(full_path, index=False)
 
@@ -135,4 +122,46 @@ async def cbs_save_dataset(ctx: Context, params: SaveDatasetInput) -> str:
             return f"Dataset saved to {full_path} ({len(records)} records){translated_msg}"
 
     except Exception as e:
-        return handle_http_error(e, "cbs_save_dataset")
+        raise ToolError(handle_http_error(e, "cbs_save_dataset")) from e
+
+
+async def cbs_list_local_datasets() -> str:
+    """List CSV files saved locally in the downloads directory."""
+    downloads_path = settings.downloads_path
+
+    if not os.path.exists(downloads_path):
+        return f"Downloads directory does not exist: {downloads_path}"
+
+    files = []
+    for f in os.listdir(downloads_path):
+        if f.endswith('.csv'):
+            full_path = os.path.join(downloads_path, f)
+            stat = os.stat(full_path)
+            size_kb = stat.st_size / 1024
+            files.append({
+                'filename': f,
+                'full_path': os.path.abspath(full_path),
+                'size_kb': round(size_kb, 1),
+                'rows': _count_csv_rows(full_path)
+            })
+
+    if not files:
+        return "No CSV files found in downloads directory. Use cbs_save_dataset first to download data."
+
+    output = []
+    for f in sorted(files, key=lambda x: x['filename']):
+        output.append(f"{f['filename']} ({f['size_kb']} KB, ~{f['rows']} rows)")
+
+    return "\n".join(output)
+
+
+def _count_csv_rows(path: str) -> str:
+    """Count rows in CSV file (approximate for large files)."""
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            # Count first 1000 lines to estimate
+            count = sum(1 for _ in f) - 1  # -1 for header
+            return str(count) if count < 1000 else f"{count}+"
+    except Exception as e:
+        logger.warning(f"Could not count rows in {path}: {e}")
+        return "?"

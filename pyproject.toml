@@ -20,11 +20,10 @@ classifiers = [
 ]
 dependencies = [
     "pandas",
-    "fastmcp>=2.13.2",
+    "mcp>=2.3.0,<3",
     "httpx[http2]>=0.28.1",
     "pydantic>=2.12.5",
     "pydantic-settings>=2.0.0",
-    "seaborn>=0.13.2",
 ]
 
 [project.urls]

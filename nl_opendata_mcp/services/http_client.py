@@ -25,7 +25,6 @@ Example:
 import asyncio
 import logging
 from typing import Optional, Any
-from contextlib import asynccontextmanager
 
 import httpx
 
@@ -119,8 +118,8 @@ class HTTPClientManager:
             if cls._client is not None:
                 try:
                     await cls._client.aclose()
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(f"Error closing HTTP client: {e}")
                 cls._client = None
                 logger.info("HTTP client closed")
 
@@ -133,7 +132,8 @@ class HTTPClientManager:
 async def fetch_with_retry(
     url: str,
     max_retries: Optional[int] = None,
-    retry_on_status: Optional[set[int]] = None
+    retry_on_status: Optional[set[int]] = None,
+    params: Optional[dict[str, Any]] = None
 ) -> httpx.Response:
     """
     Fetch URL with automatic retry on failure.
@@ -144,6 +144,9 @@ async def fetch_with_retry(
         url: URL to fetch
         max_retries: Maximum retry attempts (default from settings)
         retry_on_status: HTTP status codes to retry on (default: 429, 500, 502, 503, 504)
+        params: Optional query parameters, URL-encoded by httpx. Pass user-supplied
+            values here (never interpolate them into the URL) so they cannot
+            inject extra query parameters.
 
     Returns:
         HTTP response
@@ -157,17 +160,19 @@ async def fetch_with_retry(
     retry_on_status = retry_on_status or {429, 500, 502, 503, 504}
 
     client = await HTTPClientManager.get_client()
+    # Full URL with encoded query params, for logging only.
+    request_url = str(httpx.URL(url, params=params)) if params else url
     last_exception: Optional[Exception] = None
 
     for attempt in range(max_retries + 1):
         try:
-            response = await client.get(url)
+            response = await client.get(url, params=params)
 
             # Check if we should retry based on status code
             if response.status_code in retry_on_status and attempt < max_retries:
                 wait_time = _calculate_backoff(attempt, settings, response)
                 logger.warning(
-                    f"Request to {url} returned {response.status_code}, "
+                    f"Request to {request_url} returned {response.status_code}, "
                     f"retrying in {wait_time:.1f}s (attempt {attempt + 1}/{max_retries})"
                 )
                 await asyncio.sleep(wait_time)
@@ -182,7 +187,7 @@ async def fetch_with_retry(
             if attempt < max_retries:
                 wait_time = _calculate_backoff(attempt, settings)
                 logger.warning(
-                    f"Request to {url} failed with {type(e).__name__}, "
+                    f"Request to {request_url} failed with {type(e).__name__}, "
                     f"retrying in {wait_time:.1f}s (attempt {attempt + 1}/{max_retries})"
                 )
                 await asyncio.sleep(wait_time)
@@ -232,57 +237,23 @@ def _calculate_backoff(
     return min(backoff + jitter, settings.retry_max_wait)
 
 
-@asynccontextmanager
-async def get_http_client():
-    """
-    Context manager for HTTP client access.
-
-    This is a convenience wrapper that doesn't close the client,
-    as the client is managed globally.
-
-    Usage:
-        async with get_http_client() as client:
-            response = await client.get(url)
-    """
-    client = await HTTPClientManager.get_client()
-    yield client
-
-
-async def fetch_json(url: str, default: Any = None) -> Any:
+async def fetch_json(url: str, default: Any = None, params: Optional[dict[str, Any]] = None) -> Any:
     """
     Fetch JSON from URL with retry logic.
 
     Args:
         url: URL to fetch
         default: Default value if fetch fails
+        params: Optional query parameters, URL-encoded by httpx
 
     Returns:
         Parsed JSON response or default value
     """
     try:
-        response = await fetch_with_retry(url)
+        response = await fetch_with_retry(url, params=params)
         return response.json()
     except Exception as e:
         logger.error(f"Failed to fetch JSON from {url}: {e}")
         if default is not None:
             return default
         raise
-
-
-async def check_url_reachable(url: str, timeout: float = 5.0) -> bool:
-    """
-    Check if URL is reachable.
-
-    Args:
-        url: URL to check
-        timeout: Timeout in seconds
-
-    Returns:
-        True if URL is reachable, False otherwise
-    """
-    try:
-        client = await HTTPClientManager.get_client()
-        response = await client.head(url, timeout=timeout)
-        return response.status_code < 500
-    except Exception:
-        return False

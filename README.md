@@ -15,8 +15,8 @@ For local models I got the best results using the Devstral2 small model with gpt
 
 - **📊 Access 4800+ CBS Datasets** - Browse and query statistical data on population, economy, health, environment, and more
 - **🔍 Smart Search** - Search datasets by title, summary, or both with local caching for fast results
-- **📥 Flexible Data Fetching** - Query, filter, and download datasets in CSV or Parquet format
-- **🐍 Python Analysis** - Execute Pandas code directly on datasets without downloading
+- **📥 Flexible Data Fetching** - Query, filter, and download datasets in CSV format
+- **📈 Client-Side Analysis** - Fetch or save data as CSV; analysis and charts are left to your MCP client
 - **🗂️ Dual Source Support** - Check availability across CBS OData and data.overheid.nl
 
 ---
@@ -100,12 +100,35 @@ The server supports different transport modes:
 # Default: stdio transport
 uvx nl-opendata-mcp
 
-# HTTP transport (port 8000)
+# HTTP transport (streamable HTTP on 127.0.0.1:8000)
 TRANSPORT=http uvx nl-opendata-mcp
 
 # SSE transport (port 8000)
 TRANSPORT=sse uvx nl-opendata-mcp
 ```
+
+All settings use the `NL_OPENDATA_MCP_` prefix. The bare `TRANSPORT` and
+`LOG_LEVEL` names are also accepted for compatibility; if both are set, the
+prefixed name wins.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `NL_OPENDATA_MCP_TRANSPORT` | `stdio` | Transport mode: `stdio`, `http` (streamable HTTP), or `sse` |
+| `NL_OPENDATA_MCP_HOST` | `127.0.0.1` | Bind address for the `http`/`sse` transports |
+| `NL_OPENDATA_MCP_PORT` | `8000` | Bind port for the `http`/`sse` transports |
+| `NL_OPENDATA_MCP_LOG_LEVEL` | `ERROR` | Logging level: `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` (invalid values fall back to `ERROR`) |
+| `NL_OPENDATA_MCP_DOWNLOADS_PATH` | `./downloads` | Directory for downloaded CSV files |
+| `NL_OPENDATA_MCP_HTTP_TIMEOUT` | `30.0` | HTTP request timeout in seconds |
+
+To listen on all interfaces instead of localhost only:
+
+```bash
+NL_OPENDATA_MCP_HOST=0.0.0.0 TRANSPORT=http uvx nl-opendata-mcp
+```
+
+> **Warning:** the `http` and `sse` transports have **no authentication**.
+> Keep the default `127.0.0.1` binding unless you are exposing the server on a
+> trusted network and understand the consequences.
 
 ---
 
@@ -140,13 +163,7 @@ TRANSPORT=sse uvx nl-opendata-mcp
 |------|-------------|
 | `cbs_query_dataset` | Query data with filtering and column selection |
 | `cbs_save_dataset` | Save dataset to CSV (use `fetch_all=True` for complete dataset) |
-
-### Analysis Tools (disabled by default)
-
-| Tool | Description |
-|------|-------------|
-| `cbs_analyze_remote_dataset` | Execute Python/Pandas code on a remote dataset |
-| `cbs_analyze_local_dataset` | Execute Python/Pandas code on a local CSV file |
+| `cbs_list_local_datasets` | List CSV files saved in the downloads directory |
 
 ---
 
@@ -252,39 +269,25 @@ Use cbs_save_dataset with:
 
 ### 5. Analyzing Data
 
-**Note: Analysis tools are disabled by default. To enable them, set `USE_PYTHON_ANALYSIS=true` in the environment. It is security risk to let the model write and execute Python code on a client machine. Recommended for advanced users only. It's better to let the model query and save the data to a file, and let your CLI LLM coding tool to analyse it by writing and executing scripts. If you are running it in a non CLI environment (like LM Studio) and still want to give it the ability to analyse data, you can enable it by setting `USE_PYTHON_ANALYSIS=true` in the environment.**
+This server does not execute analysis code itself - analysis and charts are left to your MCP client. It fetches and exports data; your client does the rest.
 
-**Analyze remote dataset with Pandas:**
+**Query a slice of data for analysis:**
 ```
-Use cbs_analyze_remote_dataset with:
+Use cbs_query_dataset with:
   - dataset_id="85313NED"
-  - analysis_code="print(df.describe())"
+  - filter="Perioden eq '2023JJ00'"
+  - top=100
 ```
 
-**Calculate statistics:**
+**Or save a CSV and analyze it with your client's own tools:**
 ```
-Use cbs_analyze_remote_dataset with:
+Use cbs_save_dataset with:
   - dataset_id="85313NED"
-  - analysis_code="result = df['TotaleBevolking_1'].mean()"
+  - file_name="population_data.csv"
+  - fetch_all=true
 ```
 
-**Filter and aggregate:**
-```
-Use cbs_analyze_remote_dataset with:
-  - dataset_id="85313NED"
-  - analysis_code="""
-    filtered = df[df['Perioden'].str.contains('2023')]
-    result = filtered.groupby('Leeftijd')['TotaleBevolking_1'].sum()
-    print(result)
-    """
-```
-
-**Analyze a local CSV file:**
-```
-Use cbs_analyze_local_dataset with:
-  - dataset_path="downloads/85313NED_full.csv"
-  - analysis_code="print(df.info())"
-```
+For example, a CLI coding agent can read the saved CSV and write pandas/matplotlib scripts to compute statistics and charts. Use `cbs_list_local_datasets` to see which CSV files are already in the downloads directory.
 
 ---
 
@@ -323,7 +326,7 @@ Use cbs_get_metadata with:
 ```plaintext
 1. cbs_estimate_dataset_size(dataset_id="85313NED")           # Check size
 2. cbs_save_dataset(dataset_id="85313NED", fetch_all=True)    # Save full dataset to CSV
-3. cbs_analyze_local_dataset(...)                            # Analyze locally with Pandas
+3. Analyze the CSV with your client's own tools (e.g. pandas/matplotlib scripts)
 ```
 
 ### Workflow 3: Filtered Data Export

@@ -30,44 +30,12 @@ import json
 import os
 import logging
 from datetime import datetime, timedelta
-from typing import Optional, TypeVar, Generic, Any
-from dataclasses import dataclass
+from typing import Optional
 
 from ..config import get_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
-
-T = TypeVar('T')
-
-
-@dataclass
-class CacheEntry:
-    """A single cache entry with expiration tracking."""
-    data: Any
-    created_at: str
-    expires_at: str
-
-    @classmethod
-    def create(cls, data: Any, ttl_hours: int = 24) -> 'CacheEntry':
-        """Create a new cache entry with TTL."""
-        now = datetime.now()
-        return cls(
-            data=data,
-            created_at=now.isoformat(),
-            expires_at=(now + timedelta(hours=ttl_hours)).isoformat()
-        )
-
-    @property
-    def is_expired(self) -> bool:
-        """Check if this entry has expired."""
-        return datetime.now() > datetime.fromisoformat(self.expires_at)
-
-    @property
-    def age_hours(self) -> float:
-        """Get the age of this entry in hours."""
-        created = datetime.fromisoformat(self.created_at)
-        return (datetime.now() - created).total_seconds() / 3600
 
 
 class CatalogCache:

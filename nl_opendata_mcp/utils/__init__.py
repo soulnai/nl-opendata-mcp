@@ -2,8 +2,6 @@
 from .errors import (
     ErrorCategory,
     MCPError,
-    DatasetNotFoundError,
-    RateLimitError,
     ValidationError,
     PathTraversalError,
     handle_http_error,
@@ -15,14 +13,13 @@ from .security import (
     safe_join_path,
     ensure_directory_exists,
     validate_dataset_id,
+    validate_odata_identifier,
 )
 
 __all__ = [
     # Errors
     "ErrorCategory",
     "MCPError",
-    "DatasetNotFoundError",
-    "RateLimitError",
     "ValidationError",
     "PathTraversalError",
     "handle_http_error",
@@ -33,4 +30,5 @@ __all__ = [
     "safe_join_path",
     "ensure_directory_exists",
     "validate_dataset_id",
+    "validate_odata_identifier",
 ]

@@ -94,7 +94,7 @@ cbs_query_dataset({
 - Multiple conditions: `Geslacht eq '3000' and Perioden eq '2023JJ00'`
 
 ### Step 5: Visualization
-Create Python script with matplotlib/seaborn using analyze_local_dataset tool:
+Fetch the data with cbs_query_dataset (or save it with cbs_save_dataset), then create a Python script with matplotlib/seaborn and run it with your client's own tools:
 
 ```python
 fig, ax = plt.subplots(figsize=(12, 6))
