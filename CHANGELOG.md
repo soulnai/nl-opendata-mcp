@@ -2,6 +2,24 @@
 
 <!-- version list -->
 
+## v2.0.0 (2026-12-09)
+
+### Build System
+
+- **deps**: Upgrade locked packages that lack Python 3.15 wheels
+  ([`483b047`](https://github.com/soulnai/nl-opendata-mcp/commit/483b047d06f1d7ef041e4622f629e53449de7eb6))
+
+### Features
+
+- Move to the official MCP SDK, drop the Python sandbox and prompts
+  ([`82c6985`](https://github.com/soulnai/nl-opendata-mcp/commit/82c698501ca3cd6e571bd204fd8e268a013c3781))
+
+### Breaking Changes
+
+- The two analysis tools and the three MCP prompts are removed, NL_OPENDATA_MCP_USE_PYTHON_ANALYSIS
+  no longer exists, and the HTTP/SSE default host is now 127.0.0.1 instead of 0.0.0.0.
+
+
 ## v1.1.2 (2026-06-26)
 
 ### Bug Fixes
