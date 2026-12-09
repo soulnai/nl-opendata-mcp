@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.0.1 (2026-12-09)
+
+### Bug Fixes
+
+- Per-user catalog cache and always-fresh dataset saves
+  ([`c6a21f7`](https://github.com/soulnai/nl-opendata-mcp/commit/c6a21f7e667f3d5d37bb88f09703e2fbc8543e48))
+
+
 ## v2.0.0 (2026-12-09)
 
 ### Build System
