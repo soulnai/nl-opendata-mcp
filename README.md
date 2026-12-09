@@ -118,7 +118,13 @@ prefixed name wins.
 | `NL_OPENDATA_MCP_PORT` | `8000` | Bind port for the `http`/`sse` transports |
 | `NL_OPENDATA_MCP_LOG_LEVEL` | `ERROR` | Logging level: `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` (invalid values fall back to `ERROR`) |
 | `NL_OPENDATA_MCP_DOWNLOADS_PATH` | `./downloads` | Directory for downloaded CSV files |
+| `NL_OPENDATA_MCP_CACHE_FILE` | `catalog_cache.json` in the per-user cache folder (Windows: `%LOCALAPPDATA%\nl-opendata-mcp\Cache\`) | Path to the catalog cache file; resolved at runtime so all MCP clients share one cache |
 | `NL_OPENDATA_MCP_HTTP_TIMEOUT` | `30.0` | HTTP request timeout in seconds |
+
+Earlier versions of the server wrote `catalog_cache.json` and `dataset_cache.json`
+into the folder it was launched from (under `uvx`, whatever
+folder the MCP client started it in). Those leftover files are no longer
+used and can be deleted.
 
 To listen on all interfaces instead of localhost only:
 
@@ -164,6 +170,12 @@ NL_OPENDATA_MCP_HOST=0.0.0.0 TRANSPORT=http uvx nl-opendata-mcp
 | `cbs_query_dataset` | Query data with filtering and column selection |
 | `cbs_save_dataset` | Save dataset to CSV (use `fetch_all=True` for complete dataset) |
 | `cbs_list_local_datasets` | List CSV files saved in the downloads directory |
+
+> **Note:** `cbs_save_dataset` always fetches fresh data from CBS and always
+> writes the file — saving to a file name that already exists replaces that
+> file. There is no dataset cache. In `http`/`sse` mode, saved files are
+> written on the machine running the server (in its downloads folder), not on
+> the machine running the MCP client.
 
 ---
 

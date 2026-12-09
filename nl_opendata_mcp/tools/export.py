@@ -1,14 +1,17 @@
 """
 Export tools for saving CBS datasets to files and listing saved files.
+
+Saves always fetch fresh data from CBS: there is no dataset cache, so
+saving to an existing file name replaces that file (atomically).
 """
 import logging
 import os
+import tempfile
 import pandas as pd
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..config import get_settings
 from ..models import SaveDatasetInput
-from ..services.cache import dataset_cache
 from ..services.http_client import HTTPClientManager
 from ..services.translator import translator
 from ..utils import (
@@ -24,8 +27,33 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
+def _write_csv_atomic(df: pd.DataFrame, full_path: str) -> None:
+    """Write a DataFrame to a CSV file atomically.
+
+    Writes to a temp file in the same folder, then os.replace()s it into
+    place. If the write fails, the previous file (if any) stays untouched
+    and no partial temp file is left behind.
+    """
+    folder = os.path.dirname(full_path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=folder, prefix=".part-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            df.to_csv(f, index=False)
+        os.replace(tmp_path, full_path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 async def cbs_save_dataset(params: SaveDatasetInput) -> str:
-    """Save a dataset to a CSV file in the downloads directory."""
+    """Save a dataset to a CSV file in the downloads directory.
+
+    Always fetches fresh data from CBS; an existing file with the same name
+    is replaced.
+    """
     try:
         dataset_id = validate_dataset_id(params.dataset_id)
         # Use safe path joining to prevent path traversal
@@ -37,11 +65,6 @@ async def cbs_save_dataset(params: SaveDatasetInput) -> str:
     logger.info(f"Saving dataset {dataset_id} to {full_path}")
 
     try:
-        # Check cache
-        if dataset_cache.exists(full_path):
-            logger.info(f"Serving dataset from cache: {full_path}")
-            return f"Dataset already saved to {full_path} (cached)"
-
         client = await HTTPClientManager.get_client()
 
         if params.fetch_all:
@@ -82,14 +105,13 @@ async def cbs_save_dataset(params: SaveDatasetInput) -> str:
                     logger.warning(f"Translation failed for {dataset_id}: {e}")
                     # Continue with untranslated data
 
-            df.to_csv(full_path, index=False)
-
-            # Update cache
-            dataset_cache.set(full_path, dataset_id, len(all_records))
+            replaced = os.path.exists(full_path)
+            _write_csv_atomic(df, full_path)
 
             translated_msg = " (translated)" if params.translate else ""
+            replaced_msg = " (replaced existing file)" if replaced else ""
             logger.info(f"Dataset saved: {full_path} ({len(all_records)} records){translated_msg}")
-            return f"Full dataset saved to {full_path} ({len(all_records)} records){translated_msg}"
+            return f"Full dataset saved to {full_path} ({len(all_records)} records){translated_msg}{replaced_msg}"
         else:
             url = f"{settings.data_base_url}/{dataset_id}/TypedDataSet"
             logger.info(f"Fetching data for dataset: {url}")
@@ -112,14 +134,13 @@ async def cbs_save_dataset(params: SaveDatasetInput) -> str:
                     logger.warning(f"Translation failed for {dataset_id}: {e}")
                     # Continue with untranslated data
 
-            df.to_csv(full_path, index=False)
-
-            # Update cache
-            dataset_cache.set(full_path, dataset_id, len(records))
+            replaced = os.path.exists(full_path)
+            _write_csv_atomic(df, full_path)
 
             translated_msg = " (translated)" if params.translate else ""
+            replaced_msg = " (replaced existing file)" if replaced else ""
             logger.info(f"Dataset saved: {full_path} ({len(records)} records){translated_msg}")
-            return f"Dataset saved to {full_path} ({len(records)} records){translated_msg}"
+            return f"Dataset saved to {full_path} ({len(records)} records){translated_msg}{replaced_msg}"
 
     except Exception as e:
         raise ToolError(handle_http_error(e, "cbs_save_dataset")) from e

@@ -20,7 +20,6 @@ from nl_opendata_mcp.models import (
     MetadataType,
 )
 from nl_opendata_mcp.config import get_settings
-from nl_opendata_mcp.services.cache import dataset_cache
 
 # Every test in this module makes live HTTP calls to the CBS OData API.
 pytestmark = pytest.mark.live
@@ -91,46 +90,45 @@ async def test_save_dataset():
         print("Cleaned up test file")
 
 
-async def test_save_dataset_cache():
-    print("\nTesting cbs_save_dataset caching...")
+async def test_save_dataset_replaces_file():
+    print("\nTesting cbs_save_dataset always fetches fresh data and replaces...")
     fn = get_fn(server.cbs_save_dataset)
     settings = get_settings()
-    path = "test_cache_dataset.csv"
+    path = "test_replace_dataset.csv"
 
     # Ensure clean state
     full_path = os.path.abspath(os.path.join(settings.downloads_path, path))
     if os.path.exists(full_path):
         os.remove(full_path)
 
-    # Clear cache entry if exists
-    dataset_cache.remove(full_path)
+    try:
+        # First Call - dataset 85313NED, top 5
+        print("  1. First save (85313NED, top=5)...")
+        params = SaveDatasetInput(dataset_id="85313NED", file_name=path, top=5)
+        result1 = await fn(params)
+        print("  Result 1:", result1)
+        assert "saved" in result1.lower()
+        assert "cached" not in result1.lower()
 
-    # First Call - Should download
-    print("  1. First save (should download)...")
-    params = SaveDatasetInput(dataset_id="85313NED", file_name=path, top=10)
-    result1 = await fn(params)
-    print("  Result 1:", result1)
+        # Second Call - different dataset, same file name: must replace, never
+        # return the old file as "already saved (cached)".
+        print("  2. Second save (37230ned, top=3) - must replace the file...")
+        params2 = SaveDatasetInput(dataset_id="37230ned", file_name=path, top=3)
+        result2 = await fn(params2)
+        print("  Result 2:", result2)
+        assert "cached" not in result2.lower()
+        assert "replaced" in result2.lower()
 
-    if "cached" in result1:
-        print("  [FAIL] First call should not be cached!")
-    else:
-        print("  [PASS] First call downloaded.")
-
-    # Second Call - Should be cached
-    print("  2. Second save (should cache)...")
-    result2 = await fn(params)
-    print("  Result 2:", result2)
-
-    if "cached" in result2:
-        print("  [PASS] Second call was cached.")
-    else:
-        print("  [FAIL] Second call was NOT cached!")
-
-    # Clean up
-    if os.path.exists(full_path):
-        os.remove(full_path)
-    dataset_cache.remove(full_path)
-    print("  Cleaned up test file and cache")
+        # The file now holds the second dataset's data.
+        with open(full_path, "r", encoding="utf-8") as f:
+            rows = sum(1 for _ in f) - 1  # minus header
+        print(f"  Rows after second save: {rows}")
+        assert rows == 3
+    finally:
+        # Clean up
+        if os.path.exists(full_path):
+            os.remove(full_path)
+        print("  Cleaned up test file")
 
 
 async def test_query_dataset():
@@ -160,7 +158,7 @@ async def run_all_tests():
 
     # New tests for save functionality
     await test_save_dataset()
-    await test_save_dataset_cache()
+    await test_save_dataset_replaces_file()
 
     print("\n" + "=" * 60)
     print("ALL TESTS COMPLETED")

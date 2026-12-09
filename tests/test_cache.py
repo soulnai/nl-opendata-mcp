@@ -1,154 +1,142 @@
 
 """
 Tests for cache functionality.
+
+All tests use pytest's tmp_path for cache files: they must never read,
+write, or delete the real per-user cache folder.
 """
-import sys
+import json
+import logging
 import os
-import tempfile
+import sys
+
+import pytest
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from nl_opendata_mcp.services.cache import CatalogCache, DatasetCache
+import platformdirs
+
+from nl_opendata_mcp.config import Settings
+from nl_opendata_mcp.services.cache import CatalogCache
 
 
 class TestCatalogCache:
     """Tests for CatalogCache class."""
 
-    def test_initial_state(self):
+    def test_initial_state(self, tmp_path):
         """Test initial cache state."""
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-            cache_file = f.name
+        cache_file = str(tmp_path / "catalog_cache.json")
+        cache = CatalogCache(cache_file=cache_file, ttl_hours=24)
+        assert not cache.is_loaded
+        assert cache.data == []
+        assert not os.path.exists(cache_file)
 
-        try:
-            # Remove the file to start clean
-            os.remove(cache_file)
-            cache = CatalogCache(cache_file=cache_file, ttl_hours=24)
-            assert not cache.is_loaded
-            assert cache.data == []
-        finally:
-            if os.path.exists(cache_file):
-                os.remove(cache_file)
-
-    def test_save_and_load(self):
+    def test_save_and_load(self, tmp_path):
         """Test saving and loading cache."""
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-            cache_file = f.name
+        cache_file = str(tmp_path / "catalog_cache.json")
 
-        try:
-            # Create and save
-            cache1 = CatalogCache(cache_file=cache_file, ttl_hours=24)
-            cache1.data = [{"id": "1"}, {"id": "2"}]
+        # Create and save
+        cache1 = CatalogCache(cache_file=cache_file, ttl_hours=24)
+        cache1.data = [{"id": "1"}, {"id": "2"}]
 
-            # Load in new instance
-            cache2 = CatalogCache(cache_file=cache_file, ttl_hours=24)
-            assert len(cache2.data) == 2
-            assert cache2.data[0]["id"] == "1"
-        finally:
-            if os.path.exists(cache_file):
-                os.remove(cache_file)
+        # Load in new instance
+        cache2 = CatalogCache(cache_file=cache_file, ttl_hours=24)
+        assert len(cache2.data) == 2
+        assert cache2.data[0]["id"] == "1"
 
-    def test_clear_cache(self):
-        """Test clearing cache."""
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-            cache_file = f.name
+    def test_save_creates_parent_directory(self, tmp_path):
+        """Saving creates missing parent folders and leaves no temp files behind."""
+        cache_file = tmp_path / "nested" / "cache" / "catalog_cache.json"
+        cache = CatalogCache(cache_file=str(cache_file), ttl_hours=24)
+        cache.data = [{"id": "1"}]
 
-        try:
-            cache = CatalogCache(cache_file=cache_file, ttl_hours=24)
-            cache.data = [{"id": "1"}]
-            cache.clear()
+        assert cache_file.exists()
+        # Only the cache file itself: no leftover temp files from the
+        # atomic write.
+        assert [p.name for p in cache_file.parent.iterdir()] == ["catalog_cache.json"]
 
+    def test_corrupt_cache_is_miss_with_one_warning(self, tmp_path, caplog):
+        """A corrupt cache file counts as a cache miss: one warning, no error."""
+        cache_file = tmp_path / "catalog_cache.json"
+        cache_file.write_text("{not json", encoding="utf-8")
+
+        cache = CatalogCache(cache_file=str(cache_file), ttl_hours=24)
+        with caplog.at_level(logging.DEBUG, logger="nl_opendata_mcp.services.cache"):
+            # Simulate what load_catalog_cache() touches on a cache miss.
             assert cache.data == []
-            assert not os.path.exists(cache_file)
-        finally:
-            if os.path.exists(cache_file):
-                os.remove(cache_file)
+            assert not cache.is_loaded
+            cache.is_expired
+            assert cache.data == []
 
-    def test_stats(self):
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert len(warnings) == 1
+        assert "corrupt" in warnings[0].message.lower()
+        assert errors == []
+
+    def test_corrupt_cache_is_rewritten_as_valid_json(self, tmp_path):
+        """After a corrupt-file miss, saving replaces it with valid JSON."""
+        cache_file = tmp_path / "catalog_cache.json"
+        cache_file.write_text("{not json", encoding="utf-8")
+
+        cache = CatalogCache(cache_file=str(cache_file), ttl_hours=24)
+        assert cache.data == []  # miss
+        cache.data = [{"id": "1"}]  # refetched catalog is saved
+
+        with open(cache_file, "r", encoding="utf-8") as f:
+            content = json.load(f)  # raises if still invalid
+        assert content["data"] == [{"id": "1"}]
+
+    def test_clear_cache(self, tmp_path):
+        """Test clearing cache."""
+        cache_file = str(tmp_path / "catalog_cache.json")
+        cache = CatalogCache(cache_file=cache_file, ttl_hours=24)
+        cache.data = [{"id": "1"}]
+        cache.clear()
+
+        assert cache.data == []
+        assert not os.path.exists(cache_file)
+
+    def test_stats(self, tmp_path):
         """Test cache statistics."""
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-            cache_file = f.name
+        cache_file = str(tmp_path / "catalog_cache.json")
+        cache = CatalogCache(cache_file=cache_file, ttl_hours=24)
+        cache.data = [{"id": "1"}, {"id": "2"}]
 
-        try:
-            cache = CatalogCache(cache_file=cache_file, ttl_hours=24)
-            cache.data = [{"id": "1"}, {"id": "2"}]
-
-            stats = cache.get_stats()
-            assert stats["count"] == 2
-            assert stats["ttl_hours"] == 24
-            assert stats["loaded"] == True
-        finally:
-            if os.path.exists(cache_file):
-                os.remove(cache_file)
+        stats = cache.get_stats()
+        assert stats["count"] == 2
+        assert stats["ttl_hours"] == 24
+        assert stats["loaded"] == True
 
 
-class TestDatasetCache:
-    """Tests for DatasetCache class."""
+class TestCacheFileSetting:
+    """Tests for the cache_file setting (default and overrides)."""
 
-    def test_set_and_get(self):
-        """Test setting and getting cache entries."""
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-            cache_file = f.name
+    def test_default_is_per_user_cache_folder(self, monkeypatch):
+        """Default cache_file lives in the per-user cache folder, not the CWD."""
+        monkeypatch.delenv("NL_OPENDATA_MCP_CACHE_FILE", raising=False)
+        settings = Settings()
+        expected = os.path.join(
+            platformdirs.user_cache_dir("nl-opendata-mcp", appauthor=False),
+            "catalog_cache.json",
+        )
+        assert settings.cache_file == expected
 
-        try:
-            cache = DatasetCache(cache_file=cache_file)
-            cache.set("/path/to/file.csv", "85313NED", 1000)
+    def test_env_override(self, monkeypatch, tmp_path):
+        """NL_OPENDATA_MCP_CACHE_FILE overrides the default."""
+        override = str(tmp_path / "custom_cache.json")
+        monkeypatch.setenv("NL_OPENDATA_MCP_CACHE_FILE", override)
+        settings = Settings()
+        assert settings.cache_file == override
 
-            entry = cache.get("/path/to/file.csv")
-            assert entry is not None
-            assert entry["dataset_id"] == "85313NED"
-            assert entry["records"] == 1000
-        finally:
-            if os.path.exists(cache_file):
-                os.remove(cache_file)
-
-    def test_exists_with_file(self):
-        """Test exists check when file exists."""
-        with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as f:
-            file_path = f.name
-            f.write(b"test")
-
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-            cache_file = f.name
-
-        try:
-            cache = DatasetCache(cache_file=cache_file)
-            cache.set(file_path, "85313NED", 100)
-
-            assert cache.exists(file_path) == True
-        finally:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-            if os.path.exists(cache_file):
-                os.remove(cache_file)
-
-    def test_exists_without_file(self):
-        """Test exists check when file doesn't exist."""
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-            cache_file = f.name
-
-        try:
-            cache = DatasetCache(cache_file=cache_file)
-            cache.set("/nonexistent/file.csv", "85313NED", 100)
-
-            # Should return False and remove stale entry
-            assert cache.exists("/nonexistent/file.csv") == False
-            assert cache.get("/nonexistent/file.csv") is None
-        finally:
-            if os.path.exists(cache_file):
-                os.remove(cache_file)
-
-    def test_remove_entry(self):
-        """Test removing cache entry."""
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-            cache_file = f.name
-
-        try:
-            cache = DatasetCache(cache_file=cache_file)
-            cache.set("/path/to/file.csv", "85313NED", 100)
-            cache.remove("/path/to/file.csv")
-
-            assert cache.get("/path/to/file.csv") is None
-        finally:
-            if os.path.exists(cache_file):
-                os.remove(cache_file)
+    def test_legacy_cache_file_env_setting_is_ignored(self, monkeypatch, tmp_path):
+        """The removed dataset-cache file setting stays harmless: Settings uses
+        extra="ignore", so an old NL_OPENDATA_MCP_DATASET_CACHE_FILE in someone's
+        environment or .env does not break startup."""
+        legacy_file = tmp_path / "legacy.json"
+        monkeypatch.setenv("NL_OPENDATA_MCP_DATASET_CACHE_FILE", str(legacy_file))
+        settings = Settings()  # must not raise
+        # The removed field must not be part of the model anymore.
+        assert "DATASET_CACHE_FILE".lower() not in Settings.model_fields
+        assert not legacy_file.exists()

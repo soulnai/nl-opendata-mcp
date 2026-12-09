@@ -343,6 +343,10 @@ async def cbs_save_dataset(params: SaveDatasetInput) -> str:
     """
     Saves a dataset to a CSV file.
 
+    Always fetches fresh data from CBS; an existing file with the same name
+    is replaced. In http/sse mode the file is written on the machine running
+    the server.
+
     Args:
         params: SaveDatasetInput containing:
             - dataset_id (str): Dataset ID (e.g., '85313NED')

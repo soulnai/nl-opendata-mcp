@@ -1,20 +1,28 @@
 """
 Tests for dataset export tools (save to CSV).
+
+The live tests below make real HTTP calls to the CBS OData API and use the
+real downloads folder (cleaned up afterwards). The failure test is hermetic:
+it monkeypatches the HTTP client and points downloads_path at tmp_path.
+No test touches the per-user cache folder.
 """
-import pytest
-import sys
 import os
+import sys
+
+import pytest
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from mcp.server.mcpserver.exceptions import ToolError
+
 from nl_opendata_mcp import server
 from nl_opendata_mcp.models import SaveDatasetInput
 from nl_opendata_mcp.config import get_settings
-from nl_opendata_mcp.services.cache import dataset_cache
+from nl_opendata_mcp.services.http_client import HTTPClientManager
 
-# Every test in this module makes live HTTP calls to the CBS OData API.
-pytestmark = pytest.mark.live
+TEST_DATASET_ID = "85313NED"
+OTHER_DATASET_ID = "37230ned"
 
 
 def get_fn(tool):
@@ -27,9 +35,12 @@ def settings():
     return get_settings()
 
 
-TEST_DATASET_ID = "85313NED"
+def _first_line(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return f.readline().strip()
 
 
+@pytest.mark.live
 @pytest.mark.asyncio
 async def test_save_dataset_basic(settings):
     """Test saving dataset to CSV."""
@@ -40,7 +51,6 @@ async def test_save_dataset_basic(settings):
     # Ensure clean state
     if os.path.exists(full_path):
         os.remove(full_path)
-    dataset_cache.remove(full_path)
 
     try:
         params = SaveDatasetInput(dataset_id=TEST_DATASET_ID, file_name=path, top=10)
@@ -53,39 +63,50 @@ async def test_save_dataset_basic(settings):
         # Cleanup
         if os.path.exists(full_path):
             os.remove(full_path)
-        dataset_cache.remove(full_path)
 
 
+@pytest.mark.live
 @pytest.mark.asyncio
-async def test_save_dataset_caching(settings):
-    """Test that cached datasets return immediately."""
+async def test_save_dataset_replaces_existing_file(settings):
+    """Saving to an existing file name always fetches fresh data and replaces
+    the file (there is no dataset cache anymore)."""
     fn = get_fn(server.cbs_save_dataset)
-    path = "test_cache_check.csv"
+    path = "test_replace_check.csv"
     full_path = os.path.abspath(os.path.join(settings.downloads_path, path))
 
     # Ensure clean state
     if os.path.exists(full_path):
         os.remove(full_path)
-    dataset_cache.remove(full_path)
 
     try:
-        params = SaveDatasetInput(dataset_id=TEST_DATASET_ID, file_name=path, top=10)
+        # First save: dataset A
+        params_a = SaveDatasetInput(dataset_id=TEST_DATASET_ID, file_name=path, top=10)
+        result1 = await fn(params_a)
+        assert "saved" in result1.lower()
+        assert "cached" not in result1.lower()
+        assert "replaced" not in result1.lower()  # nothing existed yet
+        first_line_a = _first_line(full_path)
 
-        # First call - should download
-        result1 = await fn(params)
-        assert "cached" not in result1.lower() or "error" in result1.lower()
+        # Second save: different dataset, same file name -> must replace
+        params_b = SaveDatasetInput(dataset_id=OTHER_DATASET_ID, file_name=path, top=5)
+        result2 = await fn(params_b)
+        assert "cached" not in result2.lower()
+        assert "replaced" in result2.lower()
+        first_line_b = _first_line(full_path)
+        assert first_line_b != first_line_a  # different dataset -> different columns
 
-        # Second call - should be cached
-        if "saved" in result1.lower():
-            result2 = await fn(params)
-            assert "cached" in result2.lower()
+        # Third save: same dataset and name again -> still fresh, still replaces
+        result3 = await fn(params_a)
+        assert "cached" not in result3.lower()
+        assert "replaced" in result3.lower()
+        assert _first_line(full_path) == first_line_a
     finally:
         # Cleanup
         if os.path.exists(full_path):
             os.remove(full_path)
-        dataset_cache.remove(full_path)
 
 
+@pytest.mark.live
 @pytest.mark.asyncio
 async def test_save_dataset_path_traversal_blocked(settings):
     """Test that path traversal is blocked."""
@@ -97,7 +118,6 @@ async def test_save_dataset_path_traversal_blocked(settings):
     # Cleanup before test
     if os.path.exists(safe_path):
         os.remove(safe_path)
-    dataset_cache.remove(safe_path)
 
     try:
         # Try path traversal
@@ -119,4 +139,30 @@ async def test_save_dataset_path_traversal_blocked(settings):
         # Cleanup
         if os.path.exists(safe_path):
             os.remove(safe_path)
-        dataset_cache.remove(safe_path)
+
+
+@pytest.mark.asyncio
+async def test_save_dataset_failure_keeps_previous_file(settings, tmp_path, monkeypatch):
+    """A failed fetch must leave the previous file untouched and leave no
+    partial file behind (hermetic: no HTTP calls, no real downloads folder)."""
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    monkeypatch.setattr(settings, "downloads_path", str(downloads))
+
+    full_path = downloads / "keep.csv"
+    previous_content = "previous,content\n1,2\n"
+    full_path.write_text(previous_content, encoding="utf-8")
+
+    async def network_down(*args, **kwargs):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(HTTPClientManager, "get_client", network_down)
+
+    fn = get_fn(server.cbs_save_dataset)
+    params = SaveDatasetInput(dataset_id=TEST_DATASET_ID, file_name="keep.csv", top=5)
+    with pytest.raises(ToolError):
+        await fn(params)
+
+    # The previous file is untouched and no temp/partial file was left behind.
+    assert full_path.read_text(encoding="utf-8") == previous_content
+    assert [p.name for p in downloads.iterdir()] == ["keep.csv"]
