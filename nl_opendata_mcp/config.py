@@ -10,6 +10,9 @@ Environment Variables:
     - NL_OPENDATA_MCP_DATA_BASE_URL: CBS data API URL
     - NL_OPENDATA_MCP_HTTP_TIMEOUT: Request timeout in seconds
     - NL_OPENDATA_MCP_DOWNLOADS_PATH: Directory for downloaded files
+    - NL_OPENDATA_MCP_CACHE_FILE: Catalog cache file (default: per-user
+      cache folder, e.g. %LOCALAPPDATA%\\nl-opendata-mcp\\Cache\\catalog_cache.json
+      on Windows)
     - NL_OPENDATA_MCP_TRANSPORT: Server transport (stdio/http/sse)
     - NL_OPENDATA_MCP_LOG_LEVEL: Logging level (DEBUG/INFO/WARNING/ERROR/CRITICAL)
     - NL_OPENDATA_MCP_HOST: Bind host for http/sse transport (default 127.0.0.1)
@@ -28,9 +31,26 @@ from pydantic_settings import BaseSettings
 from pydantic import AliasChoices, Field, field_validator
 from functools import lru_cache
 import logging
+import os
+
+import platformdirs
 
 # Valid log levels (matches the MCPServer log_level Literal, upper case)
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+
+
+def _default_cache_file() -> str:
+    """Default catalog cache file in the per-user cache folder.
+
+    Computed at runtime (not at import time) so it always resolves to the
+    current user's cache folder, no matter which folder the MCP client
+    launches the server from. On Windows that is
+    %LOCALAPPDATA%\\nl-opendata-mcp\\Cache\\catalog_cache.json.
+    """
+    return os.path.join(
+        platformdirs.user_cache_dir("nl-opendata-mcp", appauthor=False),
+        "catalog_cache.json",
+    )
 
 
 class Settings(BaseSettings):
@@ -71,12 +91,9 @@ class Settings(BaseSettings):
         description="Directory for downloaded datasets"
     )
     cache_file: str = Field(
-        default="catalog_cache.json",
-        description="Path to catalog cache file"
-    )
-    dataset_cache_file: str = Field(
-        default="dataset_cache.json",
-        description="Path to dataset cache file"
+        default_factory=_default_cache_file,
+        description="Path to catalog cache file (per-user cache folder by default; "
+                    "resolved at runtime, not at import time)"
     )
 
     # Limits

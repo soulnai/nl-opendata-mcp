@@ -1,34 +1,33 @@
 """
 Cache management for nl-opendata-mcp server.
 
-This module provides TTL-based caching with persistence support for:
-- CBS catalog data (4,800+ datasets)
-- Downloaded dataset metadata
+This module provides TTL-based caching with persistence for the CBS catalog
+(4,800+ datasets).
 
 Features:
     - Automatic expiration based on TTL (default: 24 hours)
-    - Persistence to JSON files
-    - Lazy loading from disk
+    - Persistence to a JSON file (per-user cache folder by default, so all
+      MCP clients launching the server share one cache)
+    - Atomic writes: the file is never half-written, even when several
+      servers save to it at the same time
+    - Lazy loading from disk; a corrupt or half-written cache file counts
+      as a cache miss (one warning is logged, the catalog is fetched again)
     - Statistics and monitoring
 
 Classes:
     CatalogCache: Manages the CBS dataset catalog cache
-    DatasetCache: Tracks downloaded datasets and their locations
 
 Example:
-    >>> from nl_opendata_mcp.services import catalog_cache, dataset_cache
+    >>> from nl_opendata_mcp.services import catalog_cache
     >>>
     >>> # Check if catalog needs refresh
     >>> if catalog_cache.is_expired:
     >>>     await fetch_catalog()
-    >>>
-    >>> # Check if dataset is already downloaded
-    >>> if dataset_cache.exists("/path/to/file.csv"):
-    >>>     print("Using cached file")
 """
 import json
 import os
 import logging
+import tempfile
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -59,6 +58,7 @@ class CatalogCache:
         self._data: list = []
         self._metadata: Optional[dict] = None
         self._loaded = False
+        self._load_warned = False
 
     def _load_from_disk(self) -> bool:
         """Load cache from disk if available."""
@@ -97,11 +97,18 @@ class CatalogCache:
             return True
 
         except Exception as e:
-            logger.error(f"Failed to load cache from disk: {e}")
+            # A corrupt or half-written cache file is a cache miss, not an
+            # error: warn once and let the caller fetch the catalog again.
+            if not self._load_warned:
+                self._load_warned = True
+                logger.warning(
+                    f"Catalog cache file is unreadable or corrupt, treating as a "
+                    f"cache miss: {e}"
+                )
             return False
 
     def _save_to_disk(self) -> bool:
-        """Save cache to disk with metadata."""
+        """Save cache to disk with metadata (atomically)."""
         try:
             content = {
                 'data': self._data,
@@ -112,8 +119,27 @@ class CatalogCache:
                     'ttl_hours': self.ttl_hours
                 }
             }
-            with open(self.cache_file, 'w', encoding='utf-8') as f:
-                json.dump(content, f)
+            cache_dir = os.path.dirname(self.cache_file)
+            if cache_dir:
+                os.makedirs(cache_dir, exist_ok=True)
+            # Write a temp file in the same folder, then atomically replace
+            # the cache file. Several servers (e.g. LM Studio and opencode)
+            # can share one cache file without readers ever seeing a
+            # half-written file or clobbering each other's writes.
+            fd, tmp_path = tempfile.mkstemp(
+                dir=cache_dir or None, prefix=".catalog_cache-", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(content, f)
+                os.replace(tmp_path, self.cache_file)
+            except BaseException:
+                # Never leave a partial temp file behind.
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise
             logger.info(f"Saved {len(self._data)} datasets to cache")
             return True
         except Exception as e:
@@ -190,97 +216,5 @@ class CatalogCache:
         }
 
 
-class DatasetCache:
-    """
-    Cache manager for downloaded dataset metadata.
-
-    Tracks which datasets have been downloaded and their locations.
-    """
-
-    def __init__(self, cache_file: str = None):
-        self.cache_file = cache_file or settings.dataset_cache_file
-        self._data: dict = {}
-        self._loaded = False
-
-    def _load_from_disk(self) -> bool:
-        """Load cache from disk."""
-        if not os.path.exists(self.cache_file):
-            return False
-
-        try:
-            with open(self.cache_file, 'r', encoding='utf-8') as f:
-                self._data = json.load(f)
-            self._loaded = True
-            logger.debug(f"Loaded {len(self._data)} dataset entries from cache")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to load dataset cache: {e}")
-            return False
-
-    def _save_to_disk(self) -> bool:
-        """Save cache to disk."""
-        try:
-            with open(self.cache_file, 'w', encoding='utf-8') as f:
-                json.dump(self._data, f, indent=2)
-            logger.debug(f"Saved {len(self._data)} dataset entries to cache")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to save dataset cache: {e}")
-            return False
-
-    def get(self, path: str) -> Optional[dict]:
-        """Get cached dataset info by file path."""
-        if not self._loaded:
-            self._load_from_disk()
-        return self._data.get(path)
-
-    def set(self, path: str, dataset_id: str, records: int):
-        """Cache dataset info."""
-        if not self._loaded:
-            self._load_from_disk()
-
-        self._data[path] = {
-            'dataset_id': dataset_id,
-            'records': records,
-            'timestamp': datetime.now().isoformat()
-        }
-        self._save_to_disk()
-
-    def remove(self, path: str):
-        """Remove a cached entry."""
-        if not self._loaded:
-            self._load_from_disk()
-
-        if path in self._data:
-            del self._data[path]
-            self._save_to_disk()
-
-    def exists(self, path: str) -> bool:
-        """Check if a dataset is cached and file exists."""
-        entry = self.get(path)
-        if entry and os.path.exists(path):
-            return True
-        elif entry:
-            # File no longer exists, remove from cache
-            self.remove(path)
-        return False
-
-    @property
-    def entries(self) -> dict:
-        """Get all cache entries."""
-        if not self._loaded:
-            self._load_from_disk()
-        return self._data.copy()
-
-    def clear(self):
-        """Clear the cache."""
-        self._data = {}
-        self._loaded = False
-        if os.path.exists(self.cache_file):
-            os.remove(self.cache_file)
-            logger.info("Dataset cache cleared")
-
-
-# Global cache instances
+# Global cache instance
 catalog_cache = CatalogCache(ttl_hours=24)
-dataset_cache = DatasetCache()

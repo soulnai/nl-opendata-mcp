@@ -24,6 +24,7 @@ dependencies = [
     "httpx[http2]>=0.28.1",
     "pydantic>=2.12.5",
     "pydantic-settings>=2.0.0",
+    "platformdirs>=4",
 ]
 
 [project.urls]
