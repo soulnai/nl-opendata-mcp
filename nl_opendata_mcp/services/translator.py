@@ -24,16 +24,15 @@ import asyncio
 import logging
 import time
 from typing import Optional
-from io import StringIO
 
 import pandas as pd
 
+from ..config import get_settings
 from .http_client import fetch_json
 
 logger = logging.getLogger(__name__)
 
-# CBS OData API base URL
-CBS_ODATA_BASE = "https://opendata.cbs.nl/ODataApi/OData"
+settings = get_settings()
 
 
 class DimensionCache:
@@ -111,10 +110,11 @@ class DimensionCache:
         Returns:
             Dictionary mapping dimension keys to titles
         """
-        url = f"{CBS_ODATA_BASE}/{dataset_id}/{dimension_name}"
+        # $format=json is required: ODataFeed returns Atom XML by default.
+        url = f"{settings.data_base_url}/{dataset_id}/{dimension_name}"
 
         try:
-            data = await fetch_json(url, default={"value": []})
+            data = await fetch_json(url, default={"value": []}, params={"$format": "json"})
 
             mapping = {}
             for item in data.get("value", []):
@@ -165,66 +165,6 @@ class DimensionTranslator:
         """
         self._cache = cache or dimension_cache
 
-    async def get_dimension_columns(self, dataset_id: str) -> dict[str, str]:
-        """
-        Get dimension columns from DataProperties.
-
-        Args:
-            dataset_id: CBS dataset identifier
-
-        Returns:
-            Dictionary mapping column key to dimension type
-            (e.g., {"Geslacht": "Dimension", "Perioden": "TimeDimension"})
-        """
-        url = f"{CBS_ODATA_BASE}/{dataset_id}/DataProperties"
-
-        try:
-            data = await fetch_json(url, default={"value": []})
-
-            dimensions = {}
-            for prop in data.get("value", []):
-                prop_type = prop.get("Type", "")
-                prop_key = prop.get("Key", "")
-
-                # Dimension types: Dimension, TimeDimension, GeoDimension
-                if "Dimension" in prop_type and prop_key:
-                    dimensions[prop_key] = prop_type
-
-            return dimensions
-
-        except Exception as e:
-            logger.warning(f"Failed to get dimension columns for {dataset_id}: {e}")
-            return {}
-
-    async def get_column_titles(self, dataset_id: str) -> dict[str, str]:
-        """
-        Get human-readable titles for all columns from DataProperties.
-
-        Args:
-            dataset_id: CBS dataset identifier
-
-        Returns:
-            Dictionary mapping column Key to Title
-            (e.g., {"ProvincialeHeffingenInMlnEuro_1": "Provinciale heffingen in mln euro"})
-        """
-        url = f"{CBS_ODATA_BASE}/{dataset_id}/DataProperties"
-
-        try:
-            data = await fetch_json(url, default={"value": []})
-
-            titles = {}
-            for prop in data.get("value", []):
-                key = prop.get("Key", "")
-                title = prop.get("Title", "")
-                if key and title and key != title:
-                    titles[key] = title
-
-            return titles
-
-        except Exception as e:
-            logger.warning(f"Failed to get column titles for {dataset_id}: {e}")
-            return {}
-
     async def get_available_dimensions(self, dataset_id: str) -> list[str]:
         """
         Get list of available dimension metadata endpoints for a dataset.
@@ -235,10 +175,11 @@ class DimensionTranslator:
         Returns:
             List of dimension endpoint names
         """
-        url = f"{CBS_ODATA_BASE}/{dataset_id}"
+        # $format=json is required: ODataFeed returns Atom XML by default.
+        url = f"{settings.data_base_url}/{dataset_id}"
 
         try:
-            data = await fetch_json(url, default={"value": []})
+            data = await fetch_json(url, default={"value": []}, params={"$format": "json"})
 
             # Standard non-dimension endpoints to exclude
             standard_endpoints = {
@@ -258,43 +199,11 @@ class DimensionTranslator:
             logger.warning(f"Failed to get available dimensions for {dataset_id}: {e}")
             return []
 
-    async def translate_value(
-        self,
-        dataset_id: str,
-        dimension_name: str,
-        value: str
-    ) -> str:
-        """
-        Translate a single dimension value.
-
-        Args:
-            dataset_id: CBS dataset identifier
-            dimension_name: Dimension name
-            value: Coded value to translate
-
-        Returns:
-            Translated title or original value if not found
-        """
-        if not value or pd.isna(value):
-            return value
-
-        mapping = await self._cache.get_mapping(dataset_id, dimension_name)
-
-        # Try both stripped and original value
-        str_value = str(value)
-        if str_value.strip() in mapping:
-            return mapping[str_value.strip()]
-        if str_value in mapping:
-            return mapping[str_value]
-
-        return value
-
     async def translate_dataframe(
         self,
         df: pd.DataFrame,
         dataset_id: str,
         dimension_columns: Optional[list[str]] = None,
-        translate_column_names: bool = False,
         skip_columns: Optional[list[str]] = None
     ) -> pd.DataFrame:
         """
@@ -304,11 +213,10 @@ class DimensionTranslator:
             df: DataFrame with coded dimension values
             dataset_id: CBS dataset identifier
             dimension_columns: Specific columns to translate (auto-detects if None)
-            translate_column_names: Also translate column headers to human-readable titles (default: False to keep valid Python identifiers)
             skip_columns: Columns to skip translation (default: ['Perioden'] to preserve filterable codes)
 
         Returns:
-            DataFrame with translated dimension values and optionally translated column names
+            DataFrame with translated dimension values
         """
         if df.empty:
             return df
@@ -354,46 +262,7 @@ class DimensionTranslator:
                         if pd.notna(x) else x
                     )
 
-        # Translate column names to human-readable titles
-        if translate_column_names:
-            column_titles = await self.get_column_titles(dataset_id)
-            if column_titles:
-                # Build rename mapping for columns that have titles
-                rename_map = {
-                    col: column_titles[col]
-                    for col in translated_df.columns
-                    if col in column_titles
-                }
-                if rename_map:
-                    translated_df = translated_df.rename(columns=rename_map)
-                    logger.debug(f"Renamed {len(rename_map)} columns for {dataset_id}")
-
         return translated_df
-
-    async def translate_csv(
-        self,
-        csv_data: str,
-        dataset_id: str,
-        dimension_columns: Optional[list[str]] = None
-    ) -> str:
-        """
-        Translate dimension values in CSV data.
-
-        Args:
-            csv_data: CSV string with coded dimension values
-            dataset_id: CBS dataset identifier
-            dimension_columns: Specific columns to translate (auto-detects if None)
-
-        Returns:
-            CSV string with translated dimension values
-        """
-        try:
-            df = pd.read_csv(StringIO(csv_data))
-            translated_df = await self.translate_dataframe(df, dataset_id, dimension_columns)
-            return translated_df.to_csv(index=False)
-        except Exception as e:
-            logger.warning(f"Failed to translate CSV: {e}")
-            return csv_data
 
 
 # Global instances

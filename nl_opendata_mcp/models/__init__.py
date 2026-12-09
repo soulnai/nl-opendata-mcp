@@ -5,10 +5,7 @@ from .inputs import (
     SearchField,
     DatasetIdInput,
     SaveDatasetInput,
-    AnalyzeRemoteInput,
-    AnalyzeLocalInput,
     QueryDatasetInput,
-    OutputFormat,
     MetadataType,
     GetMetadataInput,
 )
@@ -19,10 +16,7 @@ __all__ = [
     "SearchField",
     "DatasetIdInput",
     "SaveDatasetInput",
-    "AnalyzeRemoteInput",
-    "AnalyzeLocalInput",
     "QueryDatasetInput",
-    "OutputFormat",
     "MetadataType",
     "GetMetadataInput",
 ]

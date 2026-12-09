@@ -1,1 +1,1 @@
-"""Test suite for overheid-mcp server."""
+"""Test suite for nl-opendata-mcp server."""

@@ -1,16 +1,22 @@
 """
 NL OpenData MCP Server - Main entry point.
 
-This module provides the FastMCP server that exposes CBS and data.overheid.nl
+This module provides the MCP server that exposes CBS and data.overheid.nl
 tools for accessing Dutch government open data.
 """
-from fastmcp import FastMCP, Context
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+from mcp_types import Tool as MCPTool, ToolAnnotations
+import inspect
 import logging
 import os
 
+from nl_opendata_mcp import __version__
 from nl_opendata_mcp.config import get_settings
 from nl_opendata_mcp.services.http_client import HTTPClientManager
-from nl_opendata_mcp.services.cache import catalog_cache
 from nl_opendata_mcp.utils import ensure_directory_exists
 
 # Import all models
@@ -19,8 +25,6 @@ from nl_opendata_mcp.models import (
     SearchDatasetsInput,
     DatasetIdInput,
     SaveDatasetInput,
-    AnalyzeRemoteInput,
-    AnalyzeLocalInput,
     QueryDatasetInput,
     GetMetadataInput,
 )
@@ -41,10 +45,6 @@ from nl_opendata_mcp.tools.query import (
 )
 from nl_opendata_mcp.tools.export import (
     cbs_save_dataset as _cbs_save_dataset,
-)
-from nl_opendata_mcp.tools.analysis import (
-    cbs_analyze_remote_dataset as _cbs_analyze_remote_dataset,
-    cbs_analyze_local_dataset as _cbs_analyze_local_dataset,
     cbs_list_local_datasets as _cbs_list_local_datasets,
 )
 
@@ -54,8 +54,109 @@ logger = logging.getLogger(__name__)
 # Get settings
 settings = get_settings()
 
-# Initialize FastMCP server
-mcp = FastMCP(name="cbs_mcp")
+# Instructions advertised to MCP clients
+SERVER_INSTRUCTIONS = """NL OpenData MCP server for Dutch government open data: CBS
+statistics via OData and datasets from data.overheid.nl.
+
+Workflow: find a dataset with cbs_search_datasets or cbs_list_datasets, then
+inspect it with cbs_inspect_dataset_details. CBS filters use coded values, so
+look up dimension codes with cbs_get_metadata (metadata_type='dimensions')
+before filtering. Fetch rows with cbs_query_dataset, or save a CSV with
+cbs_save_dataset. Use cbs_estimate_dataset_size before large fetches and
+cbs_check_dataset_availability to see whether a dataset is queryable via CBS
+OData or download-only on data.overheid.nl. Dataset IDs look like '85313NED'.
+"""
+
+
+# ============================================================================
+# Lifecycle Management
+# ============================================================================
+
+@asynccontextmanager
+async def lifespan(server: MCPServer) -> AsyncIterator[None]:
+    """Prepare resources on startup and release them on shutdown.
+
+    Runs inside the server's own event loop, for every transport.
+    """
+    logger.info("Initializing nl-opendata-mcp server...")
+    ensure_directory_exists(settings.downloads_path)
+    logger.info(f"Downloads directory: {os.path.abspath(settings.downloads_path)}")
+    logger.info("Server initialization complete")
+    try:
+        yield
+    finally:
+        logger.info("Cleaning up nl-opendata-mcp server...")
+        await HTTPClientManager.close()
+        logger.info("Server cleanup complete")
+
+
+def _inline_schema_refs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Replace every local `$ref` with its definition and drop `$defs`.
+
+    The SDK publishes input schemas straight from pydantic, which factors
+    shared models into `$defs` and references them with `$ref`. Some MCP
+    clients and local models handle `$ref` poorly, so inline everything
+    before publishing.
+    """
+    defs = schema.get("$defs") or {}
+
+    def resolve(node: Any, resolving: frozenset[str]) -> Any:
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                name = ref.removeprefix("#/$defs/")
+                target = defs.get(name)
+                if not isinstance(target, dict) or name in resolving:
+                    return node  # unknown or cyclic reference: keep as-is
+                siblings = {k: v for k, v in node.items() if k != "$ref"}
+                return {**resolve(target, resolving | {name}), **siblings}
+            return {k: resolve(v, resolving) for k, v in node.items()}
+        if isinstance(node, list):
+            return [resolve(v, resolving) for v in node]
+        return node
+
+    result = resolve(schema, frozenset())
+    result.pop("$defs", None)
+    # FastMCP published this; pydantic does not add it, so restore it.
+    result["additionalProperties"] = False
+    return result
+
+
+class NLOpenDataServer(MCPServer):
+    """MCPServer with cleaned tool descriptions and inlined input schemas.
+
+    Both hooks use only public SDK API: `add_tool` and `list_tools` are public
+    methods, and the schema transformation happens on the objects `list_tools`
+    returns (built fresh per call), never on the server's internals.
+    """
+
+    def add_tool(self, fn: Callable[..., Any], **kwargs: Any) -> None:
+        """Register a tool, cleaning its docstring before it becomes the description.
+
+        Tool descriptions would otherwise start with a newline and carry the
+        docstring's source indentation.
+        """
+        if kwargs.get("description") is None and fn.__doc__:
+            kwargs["description"] = inspect.cleandoc(fn.__doc__)
+        super().add_tool(fn, **kwargs)
+
+    async def list_tools(self) -> list[MCPTool]:
+        """List tools with input schemas free of `$ref`/`$defs`."""
+        tools = await super().list_tools()
+        for tool in tools:
+            if tool.input_schema:
+                tool.input_schema = _inline_schema_refs(tool.input_schema)
+        return tools
+
+
+# Initialize MCP server
+mcp = NLOpenDataServer(
+    name="nl-opendata-mcp",
+    version=__version__,
+    instructions=SERVER_INSTRUCTIONS,
+    log_level=settings.log_level,
+    lifespan=lifespan,
+)
 
 
 # ============================================================================
@@ -64,9 +165,9 @@ mcp = FastMCP(name="cbs_mcp")
 
 @mcp.tool(
     name="cbs_list_datasets",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+    annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 )
-async def cbs_list_datasets(ctx: Context, params: ListDatasetsInput) -> str:
+async def cbs_list_datasets(params: ListDatasetsInput) -> str:
     """
     Lists available datasets from the CBS OData Catalog.
 
@@ -78,14 +179,14 @@ async def cbs_list_datasets(ctx: Context, params: ListDatasetsInput) -> str:
     Returns:
         str: CSV string containing dataset list with columns: Identifier, Title, Summary
     """
-    return await _cbs_list_datasets(ctx, params)
+    return await _cbs_list_datasets(params)
 
 
 @mcp.tool(
     name="cbs_search_datasets",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+    annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 )
-async def cbs_search_datasets(ctx: Context, params: SearchDatasetsInput) -> str:
+async def cbs_search_datasets(params: SearchDatasetsInput) -> str:
     """
     Searches for datasets in the CBS OData Catalog by keyword.
 
@@ -99,14 +200,14 @@ async def cbs_search_datasets(ctx: Context, params: SearchDatasetsInput) -> str:
     Returns:
         str: CSV string containing matching datasets
     """
-    return await _cbs_search_datasets(ctx, params)
+    return await _cbs_search_datasets(params)
 
 
 @mcp.tool(
     name="cbs_check_dataset_availability",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+    annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 )
-async def cbs_check_dataset_availability(ctx: Context, params: DatasetIdInput) -> str:
+async def cbs_check_dataset_availability(params: DatasetIdInput) -> str:
     """
     Checks if a dataset is available via CBS OData (queryable) or data.overheid.nl (download-only).
 
@@ -117,7 +218,7 @@ async def cbs_check_dataset_availability(ctx: Context, params: DatasetIdInput) -
     Returns:
         str: Availability status and source information
     """
-    return await _cbs_check_dataset_availability(ctx, params)
+    return await _cbs_check_dataset_availability(params)
 
 
 # ============================================================================
@@ -126,9 +227,9 @@ async def cbs_check_dataset_availability(ctx: Context, params: DatasetIdInput) -
 
 @mcp.tool(
     name="cbs_inspect_dataset_details",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+    annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 )
-async def cbs_inspect_dataset_details(ctx: Context, params: DatasetIdInput) -> str:
+async def cbs_inspect_dataset_details(params: DatasetIdInput) -> str:
     """
     Compact dataset overview: title, dimensions, measures, and sample data.
     Use this first to understand a dataset's structure.
@@ -140,14 +241,14 @@ async def cbs_inspect_dataset_details(ctx: Context, params: DatasetIdInput) -> s
     Returns:
         str: Compact report with title, column list, and 3-row sample
     """
-    return await _cbs_inspect_dataset_details(ctx, params)
+    return await _cbs_inspect_dataset_details(params)
 
 
 @mcp.tool(
     name="cbs_get_metadata",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+    annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 )
-async def cbs_get_metadata(ctx: Context, params: GetMetadataInput) -> str:
+async def cbs_get_metadata(params: GetMetadataInput) -> str:
     """
     Unified metadata tool for detailed info, structure, dimension values, or custom endpoints.
 
@@ -179,7 +280,7 @@ async def cbs_get_metadata(ctx: Context, params: GetMetadataInput) -> str:
         1. Get dimension codes: metadata_type="dimensions", endpoint_name="Luchthavens"
         2. Use code in query: filter="Luchthavens eq 'A043591'"
     """
-    return await _cbs_get_metadata(ctx, params)
+    return await _cbs_get_metadata(params)
 
 
 # ============================================================================
@@ -188,9 +289,9 @@ async def cbs_get_metadata(ctx: Context, params: GetMetadataInput) -> str:
 
 @mcp.tool(
     name="cbs_query_dataset",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+    annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 )
-async def cbs_query_dataset(ctx: Context, params: QueryDatasetInput) -> str:
+async def cbs_query_dataset(params: QueryDatasetInput) -> str:
     """
     Queries data from a dataset with optional filtering and column selection.
 
@@ -209,14 +310,14 @@ async def cbs_query_dataset(ctx: Context, params: QueryDatasetInput) -> str:
 
     Note: Use cbs_get_metadata with metadata_type="dimensions" to find filter codes.
     """
-    return await _cbs_query_dataset(ctx, params)
+    return await _cbs_query_dataset(params)
 
 
 @mcp.tool(
     name="cbs_estimate_dataset_size",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+    annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 )
-async def cbs_estimate_dataset_size(ctx: Context, params: DatasetIdInput) -> str:
+async def cbs_estimate_dataset_size(params: DatasetIdInput) -> str:
     """
     Estimates the size of a dataset before fetching.
 
@@ -227,7 +328,7 @@ async def cbs_estimate_dataset_size(ctx: Context, params: DatasetIdInput) -> str
     Returns:
         str: Size estimation with row count, column count, and recommended fetch strategy
     """
-    return await _cbs_estimate_dataset_size(ctx, params)
+    return await _cbs_estimate_dataset_size(params)
 
 
 # ============================================================================
@@ -236,9 +337,9 @@ async def cbs_estimate_dataset_size(ctx: Context, params: DatasetIdInput) -> str
 
 @mcp.tool(
     name="cbs_save_dataset",
-    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+    annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 )
-async def cbs_save_dataset(ctx: Context, params: SaveDatasetInput) -> str:
+async def cbs_save_dataset(params: SaveDatasetInput) -> str:
     """
     Saves a dataset to a CSV file.
 
@@ -254,181 +355,21 @@ async def cbs_save_dataset(ctx: Context, params: SaveDatasetInput) -> str:
     Returns:
         str: Success message with file path and record count
     """
-    return await _cbs_save_dataset(ctx, params)
+    return await _cbs_save_dataset(params)
 
-
-# ============================================================================
-# Tool Registrations - ANALYSIS (conditional)
-# ============================================================================
 
 @mcp.tool(
     name="cbs_list_local_datasets",
-    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+    annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 )
-async def cbs_list_local_datasets(ctx: Context) -> str:
+async def cbs_list_local_datasets() -> str:
     """
     Lists all locally saved CSV datasets in the downloads directory.
 
     Returns:
         str: List of CSV files with sizes and row counts.
     """
-    return await _cbs_list_local_datasets(ctx)
-
-
-if settings.use_python_analysis:
-    @mcp.tool(
-        name="cbs_analyze_remote_dataset",
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
-    )
-    async def cbs_analyze_remote_dataset(ctx: Context, params: AnalyzeRemoteInput) -> str:
-        """
-        Analyzes a remote dataset using Python/Pandas. Fetches data and executes analysis code.
-
-        Args:
-            params: AnalyzeRemoteInput containing:
-                - dataset_id (str): Dataset ID (e.g., '85313NED')
-                - analysis_code (str, optional): Python code to execute on 'df' DataFrame
-                - script_path (str, optional): Path to .py file with analysis code
-                - filter (str, optional): OData filter to apply BEFORE fetching
-                - select (List[str], optional): Column names to fetch
-                - top (int): Maximum records to fetch (default: 10000)
-                - translate (bool): Translate coded values to text (default: True)
-
-        IMPORTANT - Translation Behavior:
-            OData filter uses RAW codes: filter="Luchthavens eq 'A043591'"
-            DataFrame contains TRANSLATED values: df['Luchthavens'] == 'Eindhoven Airport'
-            Use cbs_get_metadata(type="dimensions") to find codes.
-
-        Returns:
-            str: Analysis result. Print output or assign to 'result' variable.
-
-        Available in code: df (DataFrame), pd (pandas), np (numpy), matplotlib, seaborn.
-
-        CHARTING: Save charts with plt.savefig('chart.png'). Do NOT use plt.show().
-        """
-        return await _cbs_analyze_remote_dataset(ctx, params)
-
-
-    @mcp.tool(
-        name="cbs_analyze_local_dataset",
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
-    )
-    async def cbs_analyze_local_dataset(ctx: Context, params: AnalyzeLocalInput) -> str:
-        """
-        Analyzes a local CSV dataset using Python/Pandas code.
-
-        Args:
-            params: AnalyzeLocalInput containing:
-                - dataset_name (str): Filename from downloads folder (e.g., 'population.csv')
-                - analysis_code (str): Python code to execute. Must use print() for output.
-                - script_path (str, optional): Path to .py file with analysis code
-
-        Returns:
-            str: Output from print() statements in your code.
-
-        Available in code: df (DataFrame), pd (pandas), np (numpy), matplotlib, seaborn.
-
-        CHARTING: Save charts with plt.savefig('chart.png'). Do NOT use plt.show().
-        """
-        return await _cbs_analyze_local_dataset(ctx, params)
-
-
-# ============================================================================
-# Prompts
-# ============================================================================
-
-@mcp.prompt()
-def generate_odata_filter(table_structure: str, user_query: str) -> str:
-    """Generates an OData filter string based on the table structure and user query."""
-    return f"""You are an expert in OData V3 filtering.
-
-Based on the following table structure:
-{table_structure}
-
-And the user's request:
-"{user_query}"
-
-Please generate a valid OData V3 filter string (for the $filter parameter).
-- Use 'eq' for exact matches.
-- Use 'substringof' for partial string matches.
-- Use 'and' / 'or' for logical operations.
-- Return ONLY the filter string, nothing else.
-"""
-
-
-@mcp.prompt()
-def explore_dataset(user_query: str) -> str:
-    """Explores a specific dataset based on the user query."""
-    return f"""You are an expert in exploring datasets.
-
-Based on the following user query:
-"{user_query}"
-
-1. Use cbs_search_datasets to find relevant datasets
-2. Use cbs_inspect_dataset_details to understand the dataset structure
-3. Use cbs_get_metadata(type="dimensions") to find filter codes if needed
-4. Use cbs_query_dataset to fetch data
-
-Return the dataset ID and key findings.
-"""
-
-
-@mcp.prompt()
-def generate_chart(dataset_id: str, chart_request: str) -> str:
-    """Guide for creating charts/visualizations from CBS data."""
-    return f"""DATASET: {dataset_id}
-REQUEST: "{chart_request}"
-
-CHART BEST PRACTICES:
-
-1. DATA CONSISTENCY
-   - Match title to actual data granularity (don't label "YoY" when showing quarters)
-   - Use continuous time series - no gaps unless explicitly noted
-   - One unit per axis - never mix percentages with absolute values
-
-2. SINGLE SCALE RULE
-   - One Y-axis scale per chart (avoid dual axes - they mislead)
-   - If comparing different units, use separate subplots or normalize data
-
-3. CLARITY
-   - Labels must match axis units (if Y-axis is "thousands", don't annotate with "%")
-   - Limit to 5-7 categories/bars for readability
-   - Use consistent colors: one meaning per color across the chart
-
-4. AGGREGATION
-   - For YoY comparisons: aggregate to annual data, not quarterly
-   - For trends: use line charts, not bar charts
-   - For comparisons: use bar charts with single time period
-
-WORKFLOW:
-1. cbs_inspect_dataset_details - understand available columns
-2. cbs_get_metadata(type="dimensions") - get filter codes
-3. cbs_analyze_remote_dataset - fetch, transform, and plot
-
-CODE RULES:
-- Use plt.savefig('chart.png', dpi=150, bbox_inches='tight')
-- Always call plt.close() after saving
-- Never use plt.show()
-"""
-
-
-# ============================================================================
-# Lifecycle Management
-# ============================================================================
-
-async def initialize_server():
-    """Initialize resources on server startup."""
-    logger.info("Initializing overheid-mcp server...")
-    ensure_directory_exists(settings.downloads_path)
-    logger.info(f"Downloads directory: {os.path.abspath(settings.downloads_path)}")
-    logger.info("Server initialization complete")
-
-
-async def cleanup_server():
-    """Cleanup resources on server shutdown."""
-    logger.info("Cleaning up overheid-mcp server...")
-    await HTTPClientManager.close()
-    logger.info("Server cleanup complete")
+    return await _cbs_list_local_datasets()
 
 
 # ============================================================================
@@ -437,31 +378,18 @@ async def cleanup_server():
 
 def main():
     """Main entry point for the MCP server."""
-    import asyncio
-    import atexit
+    transport = settings.transport
+    log_level = settings.log_level
 
-    transport = os.getenv("TRANSPORT", settings.transport)
-    log_level = os.getenv("LOG_LEVEL", settings.log_level)
-
-    logging.getLogger().setLevel(getattr(logging, log_level.upper(), logging.ERROR))
+    logging.getLogger().setLevel(log_level)
     logger.info(f"Starting server with transport={transport}, log_level={log_level}")
-
-    asyncio.run(initialize_server())
-
-    def sync_cleanup():
-        try:
-            asyncio.run(cleanup_server())
-        except Exception as e:
-            logger.error(f"Cleanup error: {e}")
-
-    atexit.register(sync_cleanup)
     
     if transport == "http":
-        mcp.run(host=settings.host, port=settings.port, transport="http")
+        mcp.run(transport="streamable-http", host=settings.host, port=settings.port)
     elif transport == "sse":
-        mcp.run(host=settings.host, port=settings.port, transport="sse")
+        mcp.run(transport="sse", host=settings.host, port=settings.port)
     else:
-        mcp.run(show_banner=True, log_level=log_level)
+        mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":

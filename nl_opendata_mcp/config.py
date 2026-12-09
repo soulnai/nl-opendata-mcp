@@ -11,8 +11,12 @@ Environment Variables:
     - NL_OPENDATA_MCP_HTTP_TIMEOUT: Request timeout in seconds
     - NL_OPENDATA_MCP_DOWNLOADS_PATH: Directory for downloaded files
     - NL_OPENDATA_MCP_TRANSPORT: Server transport (stdio/http/sse)
-    - NL_OPENDATA_MCP_LOG_LEVEL: Logging level (DEBUG/INFO/WARNING/ERROR)
-    - NL_OPENDATA_MCP_USE_PYTHON_ANALYSIS: Use Python analysis for datasets. Default: False
+    - NL_OPENDATA_MCP_LOG_LEVEL: Logging level (DEBUG/INFO/WARNING/ERROR/CRITICAL)
+    - NL_OPENDATA_MCP_HOST: Bind host for http/sse transport (default 127.0.0.1)
+    - NL_OPENDATA_MCP_PORT: Bind port for http/sse transport (default 8000)
+
+    TRANSPORT and LOG_LEVEL are also accepted without the prefix for
+    compatibility; if both are set, the prefixed name wins.
 
 Example:
     >>> from nl_opendata_mcp.config import get_settings
@@ -21,8 +25,12 @@ Example:
     'https://opendata.cbs.nl/ODataFeed/OData'
 """
 from pydantic_settings import BaseSettings
-from pydantic import Field
+from pydantic import AliasChoices, Field, field_validator
 from functools import lru_cache
+import logging
+
+# Valid log levels (matches the MCPServer log_level Literal, upper case)
+_VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 
 
 class Settings(BaseSettings):
@@ -84,11 +92,12 @@ class Settings(BaseSettings):
     # Server
     transport: str = Field(
         default="stdio",
-        description="Transport mode: stdio, http, or sse"
+        description="Transport mode: stdio, http, or sse",
+        validation_alias=AliasChoices("NL_OPENDATA_MCP_TRANSPORT", "TRANSPORT"),
     )
     host: str = Field(
-        default="0.0.0.0",
-        description="Server host for http/sse transport"
+        default="127.0.0.1",
+        description="Server host for http/sse transport (0.0.0.0 listens on all interfaces)"
     )
     port: int = Field(
         default=8000,
@@ -96,7 +105,8 @@ class Settings(BaseSettings):
     )
     log_level: str = Field(
         default="ERROR",
-        description="Logging level"
+        description="Logging level",
+        validation_alias=AliasChoices("NL_OPENDATA_MCP_LOG_LEVEL", "LOG_LEVEL"),
     )
 
     # HTTP Client
@@ -123,18 +133,24 @@ class Settings(BaseSettings):
         description="Maximum wait time between retries (seconds)"
     )
 
-    # Features
-    use_python_analysis: bool = Field(
-        default=False,
-        description="Enable Python analysis tools (remote and local)"
-    )
-
     model_config = {
         "env_prefix": "NL_OPENDATA_MCP_",
         "env_file": ".env",
         "env_file_encoding": "utf-8",
         "extra": "ignore"
     }
+
+    @field_validator("log_level")
+    @classmethod
+    def _normalize_log_level(cls, value: str) -> str:
+        """Uppercase the level; fall back to ERROR for invalid values."""
+        candidate = value.strip().upper()
+        if candidate not in _VALID_LOG_LEVELS:
+            logging.getLogger(__name__).warning(
+                f"Invalid log level {value!r}; falling back to ERROR"
+            )
+            return "ERROR"
+        return candidate
 
 
 @lru_cache

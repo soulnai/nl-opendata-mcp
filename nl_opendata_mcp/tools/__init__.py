@@ -14,10 +14,6 @@ from .query import (
 )
 from .export import (
     cbs_save_dataset,
-)
-from .analysis import (
-    cbs_analyze_remote_dataset,
-    cbs_analyze_local_dataset,
     cbs_list_local_datasets,
 )
 
@@ -34,8 +30,5 @@ __all__ = [
     "cbs_inspect_dataset_details",
     # Export
     "cbs_save_dataset",
-    # Analysis
-    "cbs_analyze_remote_dataset",
-    "cbs_analyze_local_dataset",
     "cbs_list_local_datasets",
 ]

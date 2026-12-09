@@ -11,22 +11,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 pytestmark = pytest.mark.live
 
 
-class MockContext:
-    """Mock FastMCP context for testing."""
-
-    def __init__(self):
-        self.messages = []
-
-    def info(self, msg):
-        self.messages.append(('info', msg))
-
-    def error(self, msg):
-        self.messages.append(('error', msg))
-
-    def warning(self, msg):
-        self.messages.append(('warning', msg))
-
-
 class TestSearchEdgeCases:
     @pytest.mark.asyncio
     async def test_search_with_special_characters(self):
@@ -34,9 +18,7 @@ class TestSearchEdgeCases:
         from nl_opendata_mcp.tools.discovery import cbs_search_datasets
         from nl_opendata_mcp.models import SearchDatasetsInput
 
-        ctx = MockContext()
         result = await cbs_search_datasets(
-            ctx,
             SearchDatasetsInput(query="test's \"value\"", top=5)
         )
 
@@ -49,9 +31,7 @@ class TestSearchEdgeCases:
         from nl_opendata_mcp.tools.discovery import cbs_search_datasets
         from nl_opendata_mcp.models import SearchDatasetsInput
 
-        ctx = MockContext()
         result = await cbs_search_datasets(
-            ctx,
             SearchDatasetsInput(query="café München", top=5)
         )
 
@@ -63,11 +43,9 @@ class TestSearchEdgeCases:
         from nl_opendata_mcp.tools.discovery import cbs_search_datasets
         from nl_opendata_mcp.models import SearchDatasetsInput
 
-        ctx = MockContext()
         long_query = "bevolking " * 100  # Very long query
 
         result = await cbs_search_datasets(
-            ctx,
             SearchDatasetsInput(query=long_query, top=5)
         )
 
@@ -78,19 +56,19 @@ class TestSearchEdgeCases:
 class TestQueryEdgeCases:
     @pytest.mark.asyncio
     async def test_query_nonexistent_dataset(self):
-        """Should return helpful error for invalid dataset."""
+        """Should raise ToolError for a dataset that does not exist."""
+        from mcp.server.mcpserver.exceptions import ToolError
         from nl_opendata_mcp.tools.query import cbs_query_dataset
         from nl_opendata_mcp.models import QueryDatasetInput
 
-        ctx = MockContext()
-        result = await cbs_query_dataset(
-            ctx,
-            QueryDatasetInput(dataset_id="NONEXISTENT99999XYZ", top=5)
-        )
+        with pytest.raises(ToolError) as exc_info:
+            await cbs_query_dataset(
+                QueryDatasetInput(dataset_id="NONEXISTENT99999XYZ", top=5)
+            )
 
         # Should indicate error/not found
-        result_lower = result.lower()
-        assert "not found" in result_lower or "error" in result_lower or "failed" in result_lower
+        message_lower = str(exc_info.value).lower()
+        assert "not found" in message_lower or "error" in message_lower or "failed" in message_lower
 
     @pytest.mark.asyncio
     async def test_query_returns_data(self):
@@ -98,9 +76,7 @@ class TestQueryEdgeCases:
         from nl_opendata_mcp.tools.query import cbs_query_dataset
         from nl_opendata_mcp.models import QueryDatasetInput
 
-        ctx = MockContext()
         result = await cbs_query_dataset(
-            ctx,
             QueryDatasetInput(dataset_id="83765NED", top=3)
         )
 
@@ -116,10 +92,8 @@ class TestQueryEdgeCases:
         from nl_opendata_mcp.tools.query import cbs_query_dataset
         from nl_opendata_mcp.models import QueryDatasetInput
 
-        ctx = MockContext()
         # Use a filter that might match something in this geo dataset
         result = await cbs_query_dataset(
-            ctx,
             QueryDatasetInput(
                 dataset_id="83765NED",
                 filter="SoortRegio_2 eq 'Gemeente'",
@@ -136,9 +110,7 @@ class TestQueryEdgeCases:
         from nl_opendata_mcp.tools.query import cbs_query_dataset
         from nl_opendata_mcp.models import QueryDatasetInput
 
-        ctx = MockContext()
         result = await cbs_query_dataset(
-            ctx,
             QueryDatasetInput(dataset_id="83765NED", top=2)
         )
 
@@ -154,9 +126,7 @@ class TestInspectEdgeCases:
         from nl_opendata_mcp.tools.query import cbs_inspect_dataset_details
         from nl_opendata_mcp.models import DatasetIdInput
 
-        ctx = MockContext()
         result = await cbs_inspect_dataset_details(
-            ctx,
             DatasetIdInput(dataset_id="83765NED")
         )
 
@@ -170,9 +140,7 @@ class TestInspectEdgeCases:
         from nl_opendata_mcp.tools.query import cbs_inspect_dataset_details
         from nl_opendata_mcp.models import DatasetIdInput
 
-        ctx = MockContext()
         result = await cbs_inspect_dataset_details(
-            ctx,
             DatasetIdInput(dataset_id="INVALID_DATASET_XYZ123")
         )
 
@@ -187,9 +155,7 @@ class TestMetadataEdgeCases:
         from nl_opendata_mcp.tools.metadata import cbs_get_metadata
         from nl_opendata_mcp.models import GetMetadataInput, MetadataType
 
-        ctx = MockContext()
         result = await cbs_get_metadata(
-            ctx,
             GetMetadataInput(dataset_id="83765NED", metadata_type=MetadataType.INFO)
         )
 
@@ -202,10 +168,8 @@ class TestMetadataEdgeCases:
         from nl_opendata_mcp.tools.metadata import cbs_get_metadata
         from nl_opendata_mcp.models import GetMetadataInput, MetadataType
 
-        ctx = MockContext()
         # Use WijkenEnBuurten which exists in 83765NED via custom endpoint
         result = await cbs_get_metadata(
-            ctx,
             GetMetadataInput(dataset_id="83765NED", metadata_type=MetadataType.CUSTOM, endpoint_name="WijkenEnBuurten")
         )
 
@@ -214,19 +178,19 @@ class TestMetadataEdgeCases:
 
     @pytest.mark.asyncio
     async def test_query_nonexistent_metadata_endpoint(self):
-        """Should handle nonexistent metadata endpoint gracefully."""
+        """Should raise ToolError for a nonexistent metadata endpoint."""
+        from mcp.server.mcpserver.exceptions import ToolError
         from nl_opendata_mcp.tools.metadata import cbs_get_metadata
         from nl_opendata_mcp.models import GetMetadataInput, MetadataType
 
-        ctx = MockContext()
-        result = await cbs_get_metadata(
-            ctx,
-            GetMetadataInput(dataset_id="83765NED", metadata_type=MetadataType.CUSTOM, endpoint_name="NonExistentEndpoint")
-        )
+        with pytest.raises(ToolError) as exc_info:
+            await cbs_get_metadata(
+                GetMetadataInput(dataset_id="83765NED", metadata_type=MetadataType.CUSTOM, endpoint_name="NonExistentEndpoint")
+            )
 
-        # Should return error message, not crash
-        result_lower = result.lower()
-        assert "error" in result_lower or "not found" in result_lower
+        # Should raise an error, not crash
+        message_lower = str(exc_info.value).lower()
+        assert "error" in message_lower or "not found" in message_lower
 
 
 class TestEstimateSizeEdgeCases:
@@ -236,9 +200,7 @@ class TestEstimateSizeEdgeCases:
         from nl_opendata_mcp.tools.query import cbs_estimate_dataset_size
         from nl_opendata_mcp.models import DatasetIdInput
 
-        ctx = MockContext()
         result = await cbs_estimate_dataset_size(
-            ctx,
             DatasetIdInput(dataset_id="83765NED")
         )
 
@@ -254,9 +216,7 @@ class TestAvailabilityEdgeCases:
         from nl_opendata_mcp.tools.discovery import cbs_check_dataset_availability
         from nl_opendata_mcp.models import DatasetIdInput
 
-        ctx = MockContext()
         result = await cbs_check_dataset_availability(
-            ctx,
             DatasetIdInput(dataset_id="83765NED")
         )
 
@@ -269,9 +229,7 @@ class TestAvailabilityEdgeCases:
         from nl_opendata_mcp.tools.discovery import cbs_check_dataset_availability
         from nl_opendata_mcp.models import DatasetIdInput
 
-        ctx = MockContext()
         result = await cbs_check_dataset_availability(
-            ctx,
             DatasetIdInput(dataset_id="TOTALLY_FAKE_12345")
         )
 

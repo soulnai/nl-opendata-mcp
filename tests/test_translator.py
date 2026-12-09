@@ -1,7 +1,6 @@
 """
 Tests for dimension translator service.
 """
-from nl_opendata_mcp import server
 import pytest
 import pandas as pd
 from unittest.mock import patch, AsyncMock

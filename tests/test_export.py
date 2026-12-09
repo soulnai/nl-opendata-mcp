@@ -17,21 +17,9 @@ from nl_opendata_mcp.services.cache import dataset_cache
 pytestmark = pytest.mark.live
 
 
-class MockContext:
-    """Mock FastMCP context for testing."""
-    def info(self, msg): print(f"[INFO] {msg}")
-    def error(self, msg): print(f"[ERROR] {msg}")
-    def warning(self, msg): print(f"[WARNING] {msg}")
-
-
 def get_fn(tool):
     """Extract callable from FunctionTool wrapper."""
     return tool.fn if hasattr(tool, 'fn') else tool
-
-
-@pytest.fixture
-def ctx():
-    return MockContext()
 
 
 @pytest.fixture
@@ -43,7 +31,7 @@ TEST_DATASET_ID = "85313NED"
 
 
 @pytest.mark.asyncio
-async def test_save_dataset_basic(ctx, settings):
+async def test_save_dataset_basic(settings):
     """Test saving dataset to CSV."""
     fn = get_fn(server.cbs_save_dataset)
     path = "test_save_basic.csv"
@@ -56,7 +44,7 @@ async def test_save_dataset_basic(ctx, settings):
 
     try:
         params = SaveDatasetInput(dataset_id=TEST_DATASET_ID, file_name=path, top=10)
-        result = await fn(ctx, params)
+        result = await fn(params)
 
         assert "saved" in result.lower() or "error" in result.lower()
         if "saved" in result.lower():
@@ -69,7 +57,7 @@ async def test_save_dataset_basic(ctx, settings):
 
 
 @pytest.mark.asyncio
-async def test_save_dataset_caching(ctx, settings):
+async def test_save_dataset_caching(settings):
     """Test that cached datasets return immediately."""
     fn = get_fn(server.cbs_save_dataset)
     path = "test_cache_check.csv"
@@ -84,12 +72,12 @@ async def test_save_dataset_caching(ctx, settings):
         params = SaveDatasetInput(dataset_id=TEST_DATASET_ID, file_name=path, top=10)
 
         # First call - should download
-        result1 = await fn(ctx, params)
+        result1 = await fn(params)
         assert "cached" not in result1.lower() or "error" in result1.lower()
 
         # Second call - should be cached
         if "saved" in result1.lower():
-            result2 = await fn(ctx, params)
+            result2 = await fn(params)
             assert "cached" in result2.lower()
     finally:
         # Cleanup
@@ -99,7 +87,7 @@ async def test_save_dataset_caching(ctx, settings):
 
 
 @pytest.mark.asyncio
-async def test_save_dataset_path_traversal_blocked(ctx, settings):
+async def test_save_dataset_path_traversal_blocked(settings):
     """Test that path traversal is blocked."""
     fn = get_fn(server.cbs_save_dataset)
 
@@ -114,7 +102,7 @@ async def test_save_dataset_path_traversal_blocked(ctx, settings):
     try:
         # Try path traversal
         params = SaveDatasetInput(dataset_id=TEST_DATASET_ID, file_name="../../../etc/passwd", top=10)
-        result = await fn(ctx, params)
+        result = await fn(params)
 
         # Path traversal should be blocked - file saved safely in downloads dir
         # The ../../../etc/ part should be stripped, leaving just "passwd"

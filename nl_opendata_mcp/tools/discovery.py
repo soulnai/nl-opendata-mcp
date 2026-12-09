@@ -3,7 +3,7 @@ Discovery tools for finding and listing CBS datasets.
 """
 import logging
 import pandas as pd
-from fastmcp import Context
+from mcp.server.mcpserver.exceptions import ToolError
 
 from ..config import get_settings
 from ..models import ListDatasetsInput, SearchDatasetsInput, SearchField, DatasetIdInput
@@ -16,28 +16,13 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
-async def cbs_list_datasets(ctx: Context, params: ListDatasetsInput) -> str:
-    """
-    Lists available datasets from the CBS OData Catalog.
-
-    Args:
-        params: ListDatasetsInput containing:
-            - top (int): Number of records to return (default: 10, max: 1000)
-            - skip (int): Number of records to skip (default: 0)
-
-    Returns:
-        str: CSV string containing dataset list with columns: Identifier, Title, Summary
-
-    Example:
-        - Use when: "Show me available datasets" -> params with top=20
-        - Use when: "Get next page of datasets" -> params with skip=20
-    """
+async def cbs_list_datasets(params: ListDatasetsInput) -> str:
+    """List datasets from the CBS OData Catalog as CSV."""
     if not catalog_cache.is_loaded:
-        await load_catalog_cache(ctx)
+        await load_catalog_cache()
 
     if catalog_cache.data:
-        ctx.info(f"Listing datasets from cache (skip={params.skip}, top={params.top})")
-        logger.info(f"Listing datasets: skip={params.skip}, top={params.top}")
+        logger.info(f"Listing datasets from cache (skip={params.skip}, top={params.top})")
         data = catalog_cache.data[params.skip : params.skip + params.top]
         if not data:
             return "No datasets found."
@@ -45,45 +30,29 @@ async def cbs_list_datasets(ctx: Context, params: ListDatasetsInput) -> str:
         return df.to_csv(index=False)
 
     # Fallback to API if cache failed
-    url = f"{settings.catalog_base_url}/Tables?$format=json&$top={params.top}&$skip={params.skip}"
-    ctx.info(f"Listing datasets: {url}")
+    url = f"{settings.catalog_base_url}/Tables"
+    query_params = {"$format": "json", "$top": params.top, "$skip": params.skip}
     logger.info(f"Fetching datasets from API: {url}")
     try:
-        response = await fetch_with_retry(url)
+        response = await fetch_with_retry(url, params=query_params)
         data = response.json().get('value', [])
         if not data:
             return "No datasets found."
         df = pd.DataFrame(data)
         return df.to_csv(index=False)
     except Exception as e:
-        return handle_http_error(e, "cbs_list_datasets")
+        raise ToolError(handle_http_error(e, "cbs_list_datasets")) from e
 
 
-async def cbs_search_datasets(ctx: Context, params: SearchDatasetsInput) -> str:
-    """
-    Searches for datasets in the CBS OData Catalog by keyword.
-
-    Args:
-        params: SearchDatasetsInput containing:
-            - query (str): Search term (e.g., "Bevolking", "Inflation")
-            - top (int): Number of records to return (default: 10)
-            - skip (int): Number of records to skip (default: 0)
-            - search_field (str): Where to search - "all", "title", or "summary"
-
-    Returns:
-        str: CSV string containing matching datasets with columns: Identifier, Title, Summary
-
-    Example:
-        - Use when: "Find datasets about population" -> query="bevolking"
-        - Use when: "Search for inflation data" -> query="inflatie"
-    """
+async def cbs_search_datasets(params: SearchDatasetsInput) -> str:
+    """Search CBS datasets in the OData Catalog by keyword."""
     if not catalog_cache.is_loaded:
-        await load_catalog_cache(ctx)
+        await load_catalog_cache()
 
     logger.info(f"Searching datasets: query='{params.query}', field={params.search_field}")
 
     if catalog_cache.data:
-        ctx.info(f"Searching datasets in cache for '{params.query}' in {params.search_field}")
+        logger.info(f"Searching datasets in cache for '{params.query}' in {params.search_field}")
         query_lower = params.query.lower()
         matches = []
         for item in catalog_cache.data:
@@ -107,46 +76,42 @@ async def cbs_search_datasets(ctx: Context, params: SearchDatasetsInput) -> str:
         return df.to_csv(index=False)
 
     # Fallback to API
+    # Single quotes are doubled so the query cannot break out of the OData
+    # string literal; httpx URL-encodes the whole filter value, so it cannot
+    # inject extra query parameters either.
+    escaped_query = params.query.replace("'", "''")
     if params.search_field == SearchField.TITLE:
-        filter_query = f"substringof('{params.query}', Title)"
+        filter_query = f"substringof('{escaped_query}', Title)"
     elif params.search_field == SearchField.SUMMARY:
-        filter_query = f"substringof('{params.query}', Summary)"
+        filter_query = f"substringof('{escaped_query}', Summary)"
     else:
-        filter_query = f"substringof('{params.query}', Title) or substringof('{params.query}', Summary)"
+        filter_query = f"substringof('{escaped_query}', Title) or substringof('{escaped_query}', Summary)"
 
-    url = f"{settings.catalog_base_url}/Tables?$format=json&$filter={filter_query}&$top={params.top}&$skip={params.skip}"
-    ctx.info(f"Searching datasets with query '{params.query}': {url}")
+    url = f"{settings.catalog_base_url}/Tables"
+    query_params = {"$format": "json", "$filter": filter_query, "$top": params.top, "$skip": params.skip}
+    logger.info(f"Searching datasets with query '{params.query}': {url}")
     try:
-        response = await fetch_with_retry(url)
+        response = await fetch_with_retry(url, params=query_params)
         data = response.json().get('value', [])
         if not data:
             return "No matching datasets found."
         df = pd.DataFrame(data)
         return df.to_csv(index=False)
     except Exception as e:
-        return handle_http_error(e, "cbs_search_datasets")
+        raise ToolError(handle_http_error(e, "cbs_search_datasets")) from e
 
 
-async def cbs_check_dataset_availability(ctx: Context, params: DatasetIdInput) -> str:
-    """
-    Checks if a dataset is available via CBS OData (queryable) or data.overheid.nl (download-only).
-
-    Args:
-        params: DatasetIdInput containing:
-            - dataset_id (str): Dataset ID (e.g., '83583NED' or 'groningen-parkeervakken')
-
-    Returns:
-        str: Availability status and source information
-    """
+async def cbs_check_dataset_availability(params: DatasetIdInput) -> str:
+    """Check whether a dataset is queryable via CBS OData or download-only on data.overheid.nl."""
     try:
         dataset_id = validate_dataset_id(params.dataset_id)
     except ValidationError as e:
-        return e.to_error_string()
+        raise ToolError(e.to_error_string()) from e
 
     logger.info(f"Checking dataset availability: {dataset_id}")
 
     if not catalog_cache.is_loaded:
-        await load_catalog_cache(ctx)
+        await load_catalog_cache()
 
     cbs_match = next((item for item in catalog_cache.data if item.get('Identifier') == dataset_id), None)
     if cbs_match:
@@ -158,24 +123,26 @@ async def cbs_check_dataset_availability(ctx: Context, params: DatasetIdInput) -
         response = await client.get(url)
         if response.status_code == 200:
             return f"Dataset '{dataset_id}' is available and queryable via CBS OData (found via direct API check)."
-    except:
-        pass
+    except Exception as e:
+        logger.warning(f"CBS direct check failed for {dataset_id}: {e}")
 
     # Check data.overheid.nl (CKAN API)
-    ckan_url = f"{settings.ckan_base_url}/package_show?id={dataset_id}"
-    ctx.info(f"Checking data.overheid.nl for {dataset_id}...")
+    ckan_url = f"{settings.ckan_base_url}/package_show"
+    logger.info(f"Checking data.overheid.nl for {dataset_id}...")
 
     try:
         client = await HTTPClientManager.get_client()
-        response = await client.get(ckan_url)
+        response = await client.get(ckan_url, params={"id": dataset_id})
         if response.status_code == 200:
             data = response.json()
             if data.get('success'):
                 resources = data['result'].get('resources', [])
-                res_formats = [r.get('format') for r in resources]
-                return f"Dataset '{dataset_id}' found on data.overheid.nl. This source is typically download-only and NOT directly queryable. Available formats: {', '.join(res_formats)}."
+                # Some CKAN resources have no format; skip those instead of
+                # crashing on ', '.join() with a None entry.
+                res_formats = [r.get('format') for r in resources if r.get('format')]
+                formats_text = ', '.join(res_formats) if res_formats else 'none listed'
+                return f"Dataset '{dataset_id}' found on data.overheid.nl. This source is typically download-only and NOT directly queryable. Available formats: {formats_text}."
     except Exception as e:
-        ctx.error(f"Error checking data.overheid.nl: {e}")
         logger.error(f"Error checking data.overheid.nl: {e}")
 
     return f"Dataset '{dataset_id}' was not found in CBS OData catalog or data.overheid.nl."

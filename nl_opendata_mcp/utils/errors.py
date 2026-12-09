@@ -4,8 +4,6 @@ Error handling utilities for nl-opendata-mcp server.
 This module provides structured error handling:
     - MCPError: Base exception class with categorization
     - ValidationError: Input validation failures
-    - DatasetNotFoundError: Dataset not found errors
-    - RateLimitError: API rate limit errors
     - handle_http_error: Convert HTTP errors to user-friendly messages
 """
 import logging
@@ -49,35 +47,15 @@ class MCPError(Exception):
 
     def to_error_string(self) -> str:
         """Convert to user-friendly error string."""
-        base = f"Error: {self.message}"
+        # No "Error: " prefix: the MCP layer already prefixes tool failures with
+        # "Error executing tool <name>: ", so clients would otherwise see it twice.
+        base = self.message
         if self.retry_after:
             base += f" (retry after {self.retry_after}s)"
         if self.details:
             detail_str = ", ".join(f"{k}={v}" for k, v in self.details.items())
             base += f" [{detail_str}]"
         return base
-
-
-class DatasetNotFoundError(MCPError):
-    """Raised when a dataset is not found."""
-
-    def __init__(self, dataset_id: str):
-        super().__init__(
-            f"Dataset '{dataset_id}' not found. Please check the dataset ID is correct.",
-            ErrorCategory.CLIENT,
-            details={"dataset_id": dataset_id}
-        )
-
-
-class RateLimitError(MCPError):
-    """Raised when API rate limit is exceeded."""
-
-    def __init__(self, retry_after: int = 60):
-        super().__init__(
-            "Rate limit exceeded. Please wait before making more requests.",
-            ErrorCategory.EXTERNAL,
-            retry_after=retry_after
-        )
 
 
 class ValidationError(MCPError):
@@ -150,24 +128,26 @@ def handle_http_error(e: Exception, context: str = "") -> str:
 
         detail_suffix = f" Details: {response_detail}" if response_detail else ""
 
+        # No "Error: " prefix here either: the MCP layer adds
+        # "Error executing tool <name>: " on top of whatever a tool raises.
         if status == 404:
-            return f"Error: Resource not found. Please check the dataset ID is correct.{detail_suffix}"
+            return f"Resource not found. Please check the dataset ID is correct.{detail_suffix}"
         elif status == 403:
-            return f"Error: Permission denied. Access to this resource is restricted.{detail_suffix}"
+            return f"Permission denied. Access to this resource is restricted.{detail_suffix}"
         elif status == 429:
             retry_after = int(e.response.headers.get("Retry-After", 60))
-            return f"Error: Rate limit exceeded. Please wait {retry_after}s before making more requests.{detail_suffix}"
+            return f"Rate limit exceeded. Please wait {retry_after}s before making more requests.{detail_suffix}"
         elif 500 <= status < 600:
-            return f"Error: CBS API server error (status {status}). Please try again later.{detail_suffix}"
-        return f"Error: API request failed with status {status}.{detail_suffix}"
+            return f"CBS API server error (status {status}). Please try again later.{detail_suffix}"
+        return f"API request failed with status {status}.{detail_suffix}"
 
     elif isinstance(e, httpx.TimeoutException):
-        return "Error: Request timed out. The CBS API may be slow. Please try again."
+        return "Request timed out. The CBS API may be slow. Please try again."
 
     elif isinstance(e, httpx.ConnectError):
-        return "Error: Could not connect to CBS API. Please check your internet connection."
+        return "Could not connect to CBS API. Please check your internet connection."
 
     elif isinstance(e, httpx.RequestError):
-        return f"Error: Network error: {str(e)}"
+        return f"Network error: {str(e)}"
 
-    return f"Error: Unexpected error: {type(e).__name__}: {str(e)}"
+    return f"Unexpected error: {type(e).__name__}: {str(e)}"
